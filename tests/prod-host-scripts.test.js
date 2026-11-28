@@ -83,6 +83,8 @@ test('v2-stream.sh reads the delay of del-during from the third argument — a n
 // `v2 会话已续期` came out with the account whole. A script that reads a container's log carries the rule, in its form that
 // takes a local part of one or two characters too; and a line of it that prints the app's log passes the rule, or a mask
 // that has it, or counts only, or writes the file the masks are made from.
+// Since Qwen2API-9gu, item 4: no script here carries the rule of three at all — the proxy probes masked with it, over
+// what they print themselves.
 
 test('every script that reads a container’s log masks account addresses, and a line that prints the app’s log goes through the mask', () => {
     // The rule as the scripts spell it, in sed and in JavaScript.
@@ -92,10 +94,10 @@ test('every script that reads a container’s log masks account addresses, and a
     let readers = 0
     for (const name of fs.readdirSync(scripts).filter(name => name.endsWith('.sh'))) {
         const script = fs.readFileSync(path.join(scripts, name), 'utf8')
+        assert.doesNotMatch(script, ruleOfThree, `${name}: the rule that left a local part of one or two characters whole`)
         if (!script.includes('docker logs')) continue
         readers++
         assert.match(script, rule, `${name}: the rule`)
-        assert.doesNotMatch(script, ruleOfThree, `${name}: the rule that left a local part of one or two characters whole`)
         // A named mask is one that has the rule: the function `mask() { … }` — on one line, or up to the line that closes it.
         const lines = script.split('\n')
         const at = lines.findIndex(line => line.startsWith('mask() {'))
