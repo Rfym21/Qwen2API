@@ -204,3 +204,31 @@ test('v2-pong.sh: dry does not touch the barrier; live passes it and marks the m
     assert.equal(mistyped.status, 3, mistyped.stdout)
     assert.equal(sent(), before + 2, 'a mistyped mode sends nothing inside the minute')
 })
+
+// Since Qwen2API-9gu (2026-11-28): the scripts carry JavaScript — in heredocs and in one `bun -e` argument —, and
+// bash -n does not read it: a slip there comes out on the host, at the live check. Every piece is given to node as
+// an ES module — top-level await is allowed there, as under bun —, to be checked for syntax.
+
+test('the JavaScript inside every script of tools/prod-host parses', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-js-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    let pieces = 0
+    for (const name of fs.readdirSync(scripts).filter(name => name.endsWith('.sh')).sort()) {
+        const lines = fs.readFileSync(path.join(scripts, name), 'utf8').split('\n')
+        // A heredoc opened by a line ending in <<'JS' ends at the line JS; the argument of `bun -e` at the line '.
+        const openings = lines.flatMap((line, at) => [
+            [/<<'JS'\s*$/.exec(line), 'JS'],
+            [/bun -e '\s*$/.exec(line), "'"]
+        ].filter(([opened]) => opened).map(([, closing]) => ({ at, closing })))
+        for (const { at, closing } of openings) {
+            const end = lines.indexOf(closing, at + 1)
+            assert.ok(end > at, `${name}:${at + 1}: the piece is closed`)
+            const file = path.join(dir, `${name}.${at + 1}.mjs`)
+            fs.writeFileSync(file, lines.slice(at + 1, end).join('\n'))
+            const run = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' })
+            assert.equal(run.status, 0, `${name}:${at + 2}: ${run.stderr.split('\n')[0]}`)
+            pieces++
+        }
+    }
+    assert.equal(pieces, 21, 'the pieces of JavaScript the scripts carry')
+})
