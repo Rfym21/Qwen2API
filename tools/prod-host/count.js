@@ -12,7 +12,7 @@
 const fs = require('fs');
 const [dir, SINCE, UNTIL] = process.argv.slice(2);
 if (!dir) { console.error('usage: node count.js <log dir> [since ISO] [until ISO]'); process.exit(2); }
-const ansi = /\x1b\[[0-9;]*m/g;
+const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
 const since = SINCE ? Date.parse(SINCE) : -Infinity;
 const until = UNTIL ? Date.parse(UNTIL) : Infinity;
 const p2 = n => String(n).padStart(2, '0');

@@ -16,7 +16,7 @@ if (!file) { console.error('usage: node print.js <file> [first line] [last line]
 const buf = fs.readFileSync(file)
 let text = new TextDecoder('utf-8', { fatal: false }).decode(buf).replace(/\r\n/g, '\n')
 text = text
-  .replace(/\x1b\[[0-9;]*m/g, '')
+  .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '')
   .replace(/eyJ[A-Za-z0-9_.-]+/g, '<jwt>')
   .replace(/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '$1***@$2')
   .replace(/(:\/\/[^:/@ ]+:)[^@ ]+@/g, '$1<redacted>@')

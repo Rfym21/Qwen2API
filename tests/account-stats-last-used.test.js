@@ -61,7 +61,7 @@ test('accountStats carries lastUsed of each account — null until the rotator t
         res = await read()
         const kept = accountManager.accountRotator.getStats().usageStats
         const first = {}
-        for (const [i, account] of res.body.accounts.entries()) {
+        for (const account of res.body.accounts) {
             if (account.email === taken.email) {
                 const lastUsed = account.lastUsed
                 assert.ok(Number.isInteger(lastUsed) && before <= lastUsed && lastUsed <= after, `${account.email}: ${lastUsed}`)

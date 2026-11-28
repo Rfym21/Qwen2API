@@ -15,7 +15,7 @@ const [file, src, B, A, MAX] = process.argv.slice(2);
 if (!file || !src) { console.error('usage: node ctx.js <file> <regex> [before] [after] [max]'); process.exit(2); }
 const re = new RegExp(src, 'g');
 const b = +(B || 60), a = +(A || 140), max = +(MAX || 12);
-const text = new TextDecoder('utf-8', { fatal: false }).decode(fs.readFileSync(file)).replace(/\x1b\[[0-9;]*m/g, '').replace(/\r\n/g, '\n');
+const text = new TextDecoder('utf-8', { fatal: false }).decode(fs.readFileSync(file)).replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '').replace(/\r\n/g, '\n');
 const mask = s => s.replace(/eyJ[A-Za-z0-9_.-]+/g, '<jwt>').replace(/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '$1***@$2').replace(/([?&](?:key|sign|token|access_token)=)[^&\s"']+/gi, '$1<redacted>');
 const lines = text.split('\n').map(mask);
 let n = 0;

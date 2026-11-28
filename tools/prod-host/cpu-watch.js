@@ -4,6 +4,7 @@
 // container — docker exec -i <worker> node - <seconds> <step ms> < tools/prod-host/cpu-watch.js:
 // the CPU of each account's browser processes, by its profile folder; so the account a request
 // went to is told. Reads /proc only.
+// Changed in the repository for the linter (Qwen2API-skb): two starting values and a variable it never read are gone.
 
 // Работает внутри контейнера воркера: node - <секунды> <шаг мс> — читает /proc, группирует CPU (ticks utime+stime) процессов
 // по каталогу профиля (account-<8 hex>). Ничего не меняет, никуда не ходит. Печать: JSON-строки.
@@ -11,7 +12,7 @@ const [DUR = '3', STEP = '250'] = process.argv.slice(2)
 const fs = require('fs')
 const snap = () => { const m = new Map()
   for (const d of fs.readdirSync('/proc')) { if (!/^\d+$/.test(d)) continue
-    let cmd = '', st = ''
+    let cmd, st
     try { cmd = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8'); st = fs.readFileSync(`/proc/${d}/stat`, 'utf8') } catch { continue }
     const u = /user-data-dir=\/app\/profiles\/(account-[0-9a-f]{8})/.exec(cmd); if (!u) continue
     const f = st.slice(st.lastIndexOf(')') + 2).split(' ')
@@ -19,7 +20,7 @@ const snap = () => { const m = new Map()
   return m }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 ;(async () => {
-  const t0 = Date.now(); let prev = snap(); const first = new Map(prev); const total = new Map()
+  const t0 = Date.now(); let prev = snap(); const total = new Map()
   console.log(JSON.stringify({ at: 0, kind: 'start', accounts: [...prev.keys()], procs: prev.size, hz: require('os').cpus().length }))
   while (Date.now() - t0 < Number(DUR) * 1000) {
     await sleep(Number(STEP)); const s = snap(); const at = Date.now() - t0; const d = {}
