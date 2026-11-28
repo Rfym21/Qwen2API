@@ -4,13 +4,15 @@
 #   72c1a28f5fcc7dc36bca25416c0efcb57f3fc5724ba0c6edd88fe53c1cf3baa7
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines and by two lines of its own (Qwen2API-skb):
-# the mask takes an account address with a local part of one or two characters too.
+# differs from the host original by these comment lines, by two lines of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too; and by four
+# lines of the host original taken out (Qwen2API-9gu): in state, the count of who is next — it
+# was made and never printed, and the mode says to read the counters instead of predicting.
 # Accounts of the application and direct calls to the signin worker, for the live checks of the
 # rollout. Everything runs inside the app container: the admin key and the worker secret are read
 # there and never printed; an account is named by its number in /api/getAllAccounts and its email
 # stays inside the container (masked in what is shown). Shaped after /root/v2-media.sh.
-#   bash /root/v2-acc.sh state            accounts: proxy, token life, the rotator's record (last use), who is next
+#   bash /root/v2-acc.sh state            accounts: proxy, token life, the rotator's record (last use), how to tell who is next
 #   bash /root/v2-acc.sh health            the worker's /health
 #   bash /root/v2-acc.sh profiles          profile folders of the worker, next to the account each belongs to
 #   bash /root/v2-acc.sh egress <n>        ONE call straight to the worker for account n: POST /api/v2/chats/new
@@ -85,17 +87,13 @@ const stats = await fetch("http://127.0.0.1:3000/api/accountStats", { headers: a
 const record = new Map((stats.accounts || []).map(a => [a.email, a]))
 const now = Date.now()
 say("accounts:", list.length, "| rotator keys in a record:", Object.keys((stats.accounts || [])[0] || {}).filter(k => k !== "email").join(","))
-let next = null
 list.forEach((a, i) => {
   const raw = a.expires
   const ms = typeof raw === "number" ? (raw < 1e12 ? raw * 1000 : raw) : raw ? Date.parse(raw) : NaN
   const hours = Number.isFinite(ms) ? Math.round((ms - now) / 60000) / 10 : null
   const rec = { ...(record.get(a.email) || {}) }
   delete rec.email
-  const lastUsed = rec.lastUsed ?? rec.lastUsedAt ?? null
   say(" #" + i, label(a).slice(2), "|", proxyOf(a), "| token hours left:", hours, "| record:", JSON.stringify(rec))
-  const available = rec.available !== false && rec.cliAvailable !== false && !(hours !== null && hours <= 0)
-  if (available && (!next || (lastUsed || 0) < (next.lastUsed || 0))) next = { i, lastUsed: lastUsed || 0, a }
 })
 say("usage so far per account (input/output tokens of chat):", list.map((a, i) => "#" + i + " " + JSON.stringify(record.get(a.email)?.stats?.chat ?? null)).join("  "))
 say("which account a request takes: the least recently used of the available. After a start of the app the first use is NOT in the order of this list (27.11: #1, #2, #0) — read the counters above before and after a request instead of predicting.")
