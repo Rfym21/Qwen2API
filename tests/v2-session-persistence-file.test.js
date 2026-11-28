@@ -403,6 +403,72 @@ test('browser mode without storage (none) keeps sessions memory-only, like befor
   }
 })
 
+// Qwen2API-9gu, item 7 (2026-11-28): storage switched off — DATA_SAVE_MODE=none, as the gate and the smokes run the
+// app — is a mode, not a failure. The app warned on every published session that it could not save it, which
+// saveV2Session answers there by design; with storage on that line says a sign-in is at stake after a restart,
+// with it off it says nothing. Both warnings — of the session and of the token the record did not take — are
+// for storage that is on.
+
+// What the app warns while `fn` runs.
+async function warned(fn) {
+    const { logger } = require('../src/utils/logger')
+    const lines = []
+    const warn = logger.warn
+    logger.warn = message => lines.push(String(message))
+    try { await fn() } finally { logger.warn = warn }
+    return lines
+}
+
+const BROWSER_NONE = { API_KEY: 'v2-persist-test', V2_SESSION_MODE: 'browser', QWEN_CHAT_PROXY_URL: 'https://chat.qwen.ai',
+    DATA_SAVE_MODE: 'none', ENABLE_FILE_LOG: 'false' }
+
+// A recovery as this file drives it: the worker renews, the session is published, its token offered to the record —
+// which answers a refusal, whatever the storage does. Returns what the app warned meanwhile.
+async function recoveryWhoseRecordRefuses(persistenceModule, email) {
+    const registry = require('../src/utils/account-registry')
+    const token = tokenWith(live(1800))
+    renewImpl = async () => ({ token })
+    const manager = registry.manager
+    registry.manager = { adoptSessionToken: async () => false }
+    try {
+        const account = { email }
+        // Awaited here, so that the record is the refusing one until the recovery has ended.
+        return await warned(async () => {
+            assert.ok(await persistenceModule.recoverSession(email, account, 'upstream_session_unauthorized'), 'the recovery published a session')
+        })
+    } finally { registry.manager = manager }
+}
+
+test('storage off: a published session is not warned about, and a recovery that offers its token to a refusing record is not either', async () => {
+    const restore = fresh(BROWSER_NONE)
+    try {
+        const persistenceModule = require('../src/utils/v2-session-persistence')
+        const store = require('../src/utils/v2-session-store')
+        // The publication alone: storage answers false, as it does in this mode by design.
+        assert.deepEqual(await warned(() => persistenceModule.publishSession('quiet@example.invalid', { token: tokenWith(live(1800)), expiresAt: live(1800), jar: jarWith() })), [])
+        assert.deepEqual(await recoveryWhoseRecordRefuses(persistenceModule, 'quiet-recovery@example.invalid'), [])
+        assert.ok(store.sessions.has('quiet-recovery@example.invalid'), 'the sessions are in memory, as in this mode they are kept')
+        assert.deepEqual(await persistenceModule.persistence.loadV2Sessions(), {})
+    } finally {
+        restore()
+        workerCalls.renew.length = 0
+        workerCalls.renewOptions.length = 0
+    }
+})
+
+test('storage on: both are still said — a session storage does not take, and a token the record refuses', async () => {
+    await withBrowserFile(async ({ persistenceModule }) => {
+        // Storage answers the session with a refusal too, as a full disk would.
+        const persistence = persistenceModule.persistence
+        const save = persistence.saveV2Session
+        persistence.saveV2Session = async () => false
+        try {
+            assert.deepEqual((await recoveryWhoseRecordRefuses(persistenceModule, 'said@example.invalid')).map(line => line.slice(0, line.indexOf(' ('))),
+                ['v2 会话持久化失败', 'v2 会话 токен принят в памяти, но не сохранён'])
+        } finally { persistence.saveV2Session = save }
+    })
+})
+
 /* ------------------------------------------------ recovery (Qwen2API-3ue.2) -- */
 
 const live = seconds => Math.floor(Date.now() / 1000) + seconds
