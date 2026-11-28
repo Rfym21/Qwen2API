@@ -133,6 +133,15 @@ async function restoreSessions() {
 }
 
 /**
+ * Storage switched off — DATA_SAVE_MODE=none, as the gate and the smokes run the
+ * app — is a mode, not a failure: nothing is saved there by design, saveV2Session
+ * answering false. A warning of it on every published session says a sign-in is
+ * at stake where none is; the two warnings are for storage that is on
+ * (Qwen2API-9gu, item 7).
+ */
+const storageOff = () => config.dataSaveMode === 'none'
+
+/**
  * Publish a freshly harvested session: memory store first (requests can use
  * it immediately), then persistence. Never throws — callers may fire and
  * forget; a persist failure costs a re-signin after the next restart, not
@@ -147,7 +156,7 @@ async function publishSession(email, session, { allowCreate = false } = {}) {
     if (!store.browser || !email || !session) return false
     store.setSession(email, session)
     const saved = await persistence.saveV2Session(email, serializeSession(session), { allowCreate })
-    if (!saved) {
+    if (!saved && !storageOff()) {
         logger.warn(`v2 会话持久化失败 (${email})——重启后需重新登录`, 'V2SESSION')
     }
     return saved
@@ -163,7 +172,7 @@ async function publishSession(email, session, { allowCreate = false } = {}) {
 async function adoptToken(email, session) {
     const manager = require('./account-registry').manager
     const saved = manager ? await manager.adoptSessionToken(email, session) : null
-    if (saved === false) {
+    if (saved === false && !storageOff()) {
         logger.warn(`v2 会话 токен принят в памяти, но не сохранён (${email})——после рестарта нужен повторный вход`, 'V2SESSION')
     }
 }

@@ -4,9 +4,11 @@
 #   aa2e258c5b1dce7c2113db898bd440f70af6758a2d3d3bf8d639c882851cec2b
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines and by these comment lines and by two lines of its own (Qwen2API-skb):
-# what it prints of the logs is masked of account addresses too — it masked JWTs only —, as the runbook
-# says of every script here.
+# differs from the host original by these comment lines and by eleven lines of its own. Two since
+# Qwen2API-skb: what it prints of the logs is masked of account addresses too — it masked JWTs
+# only —, as the runbook says of every script here. Nine since Qwen2API-9gu, item 5: live goes
+# behind the minute barrier of v2-media.sh (/root/.v2-media-last) — live was the one live mode
+# of the host without it; dry does not touch the barrier.
 # Runbook step 5: ONE request into the app (POST /v1/chat/completions, stream), then the logs
 # that say what the worker and the app made of it. The admin key is read inside the container
 # and never printed; JWTs are masked in what is shown.
@@ -15,9 +17,19 @@
 set -u
 S=m04skwsg8kck8ckwkc04ssss
 MODE=${1:-dry}
+LAST=/root/.v2-media-last
 Q=$(docker ps --format '{{.Names}}' | grep "$S" | grep -v -E 'signin-worker|dnsproxy')
 W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +%FT%TZ
+# Live requests go one at a time, a minute apart by the prod host's own clock — the barrier of v2-media.sh.
+if [ "$MODE" != dry ]; then
+  now=$(date -u +%s); last=$(cat "$LAST" 2>/dev/null || echo 0); left=$((65 - (now - last)))
+  if [ "$left" -gt 0 ]; then
+    echo "REFUSED: $left s are left of the minute between two live requests (prod clock)"
+    exit 3
+  fi
+  date -u +%s > "$LAST"
+fi
 docker exec -e MODE="$MODE" "$Q" bun -e '
 const started = Date.now()
 const at = () => "+" + ((Date.now() - started) / 1000).toFixed(2) + "s"
