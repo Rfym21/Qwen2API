@@ -5,6 +5,8 @@
 // the CPU of each account's browser processes, by its profile folder; so the account a request
 // went to is told. Reads /proc only.
 // Changed in the repository for the linter (Qwen2API-skb): two starting values and a variable it never read are gone.
+// Changed again (Qwen2API-9gu, item 6): the start record’s field `hz` is `cpus` — it holds the number of processors
+// the machine has (os().cpus().length), not a tick rate; nothing in the repository read the field.
 
 // Работает внутри контейнера воркера: node - <секунды> <шаг мс> — читает /proc, группирует CPU (ticks utime+stime) процессов
 // по каталогу профиля (account-<8 hex>). Ничего не меняет, никуда не ходит. Печать: JSON-строки.
@@ -21,7 +23,7 @@ const snap = () => { const m = new Map()
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 ;(async () => {
   const t0 = Date.now(); let prev = snap(); const total = new Map()
-  console.log(JSON.stringify({ at: 0, kind: 'start', accounts: [...prev.keys()], procs: prev.size, hz: require('os').cpus().length }))
+  console.log(JSON.stringify({ at: 0, kind: 'start', accounts: [...prev.keys()], procs: prev.size, cpus: require('os').cpus().length }))
   while (Date.now() - t0 < Number(DUR) * 1000) {
     await sleep(Number(STEP)); const s = snap(); const at = Date.now() - t0; const d = {}
     for (const [k, v] of s) { const x = v - (prev.get(k) || 0); if (x) { d[k.slice(8, 16)] = x; total.set(k, (total.get(k) || 0) + x) } }

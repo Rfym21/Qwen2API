@@ -3,12 +3,14 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const vm = require('node:vm')
 const { spawnSync } = require('node:child_process')
 
 // The reading tools of tools/prod-host (Qwen2API-skb, item 8; after a reading review of 28.11) print what a log
 // holds of an account only masked: an address, be its local part short or long; a JWT; a password and a key in
 // a URL — and a match that cuts an address shows the masked pieces. They run as commands, on files made for them.
 const tools = path.join(__dirname, '..', 'tools', 'prod-host')
+const read = name => fs.readFileSync(path.join(tools, name), 'utf8')
 const tool = (name, args) => spawnSync(process.execPath, [path.join(tools, name), ...args], { encoding: 'utf8' })
 const run = (name, args) => {
     const result = tool(name, args)
@@ -67,4 +69,21 @@ test('hour-stats.js and count.js read a directory that has the masked copies onl
     const usage = tool('count.js', [])
     assert.equal(usage.status, 2)
     assert.match(usage.stderr, /usage: node count\.js <log dir>/)
+})
+
+// Qwen2API-9gu, item 6 (2026-11-28): the start record of cpu-watch.js told the number of processors under the name
+// `hz`, which is a tick rate. It is `cpus` now. The script reads /proc, so it does not run outside Linux: the
+// record is taken out of the file and made as the script makes it.
+
+test('cpu-watch.js: the start record names the number of processors `cpus`, and nothing of it is `hz`', () => {
+    const source = read('cpu-watch.js')
+    // The number is compared with the machine's own: where the machine tells none, the comparison would say nothing.
+    assert.ok(os.cpus().length > 0, 'this machine tells its processors')
+    const line = source.split('\n').find(text => text.includes("kind: 'start'"))
+    const literal = /\bJSON\.stringify\((\{.*\})\)/.exec(line)[1]
+    // As the script makes it, with the processes of two accounts seen; read back from JSON, as its reader has it.
+    const record = JSON.parse(JSON.stringify(vm.runInNewContext(`(${literal})`, { prev: new Map([['account-01234567', 10], ['account-89abcdef', 5]]), require })))
+    assert.deepEqual(record, { at: 0, kind: 'start', accounts: ['account-01234567', 'account-89abcdef'], procs: 2, cpus: os.cpus().length })
+    // The commands only: the header’s comment says what the field was called.
+    assert.doesNotMatch(source.split('\n').filter(text => !text.startsWith('//')).join('\n'), /\bhz\b/)
 })
