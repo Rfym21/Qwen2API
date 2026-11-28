@@ -378,14 +378,25 @@ NOTES Qwen2API-l7x, запись «27.11, 02:43 UTC».
 
 С 28.11.2026 (Qwen2API-eaa, п. 6) источник `v2-media.sh`, `v2-abort.sh`, `v2-verify.sh` и
 `deploy-watch.sh` — репозиторий, `tools/prod-host/`; первые три на хосте прода (`/root/`)
-— от 28.11.2026, их sha256 — в заголовке каждого файла. Остальные скрипты таблицы выше —
-только на хосте.
+— от 28.11.2026, их sha256 — в заголовке каждого файла. В тот же день (Qwen2API-skb, п. 7) туда же
+перенесены остальные скрипты хоста — восемь файлов в таблице ниже; на хосте прода
+они пока прежние, копия попадает на хост файлом, как написано ниже, когда владелец
+скажет. Только на хосте остались пробы прокси — `v2-proxy-speed.sh` и
+`v2-proxy-probe.sh`.
 
 | Файл в `tools/prod-host/` | Где идёт | Режимы (заголовок скрипта) | sha256 оригинала |
 | --- | --- | --- | --- |
 | `v2-media.sh` | `/root/` на хосте прода | `dry \| rehearse \| pong \| image \| video \| doc \| picmsg \| close \| get [url]` | `e780173505e1…` |
 | `v2-abort.sh` | `/root/` на хосте прода | `dry \| abort \| plain` | `164cab27cedf…` |
 | `v2-verify.sh` | `/root/` на хосте прода | `<полный тег>` | `9ab5fa5ca8cb…` |
+| `v2-step2.sh` | `/root/` на хосте прода | `<полный тег>` | `0e80cb927ade…` |
+| `v2-save-logs.sh` | `/root/` на хосте прода | `<имя>` | `596f609f1e9b…` |
+| `v2-acc.sh` | `/root/` на хосте прода | `state \| health \| profiles \| egress <№> \| renew <№> [force] \| forget <№> \| del <№>` | `72c1a28f5fcc…` |
+| `v2-add-account.sh` | `/root/` на хосте прода | `proxycheck \| dry \| add <№> \| list` | `4d80c2881e61…` |
+| `v2-forget-stale.sh` | `/root/` на хосте прода | `[plan] \| apply` | `0c99e30a796d…` |
+| `v2-stream.sh` | `/root/` на хосте прода | `renew-during <№> [story\|img] [задержка] \| del-during <№> [задержка] \| par <2\|3>` | `927ae218e18b…` |
+| `v2-abort-media.sh` | `/root/` на хосте прода | `dry [img\|vid\|early] \| imgabort \| vidabort \| early` | `2cc195dbf3d7…` |
+| `v2-pong.sh` | `/root/` на хосте прода | `dry \| live` | `aa2e258c5b1d…` |
 | `deploy-watch.sh` | машина разработки | `<время слияния, ISO> [секунд ожидания вебхука, 180] [uuid деплоя]` | `7637a2faf59c…` |
 
 От оригиналов копии отличаются только комментарием в начале файла (у `deploy-watch.sh`
