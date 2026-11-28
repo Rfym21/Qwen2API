@@ -74,6 +74,13 @@
  * among the accepted. Seen live once, on 2026-11-24 — a stream the page made
  * as an XMLHttpRequest, answered with the punish envelope under status 200 —
  * and none recorded since the stream is a fetch (Qwen2API-3ue.9).
+ *
+ * Since Qwen2API-skb (2026-11-28) a WARN that the app dropped what qwen.ai's
+ * answer carried in the role of a function is named instead of listed as
+ * unknown — `app.functionDeltaDropped`: seen under a long stream of numbers
+ * while the model called code_interpreter, once on 27.11 and twice on 28.11.
+ * The phase and the name the line says go into no name of a counter, and the
+ * verdict does not move.
  */
 
 // Terminal colors, as the logger writes them on a console.
@@ -535,6 +542,12 @@ function readAppLine(report, level, message, at) {
         // The app had the worker forget a removed account, and its browser profile goes after a pause
         // (Qwen2API-t8s; src/utils/account.js): the worker's own `forget` lines say what came of it.
         bump(report, 'app.forgetProfileDeferred')
+    } else if (message.startsWith('Dropped upstream role:function delta with phase "')) {
+        // The app dropped what qwen.ai's answer carried in the role of a function (src/utils/chat-helpers.js): an
+        // injection of the platform's, never the model's answer. Seen live on 27.11 and on 28.11, under a long
+        // stream of numbers while the model called code_interpreter. The line says the phase and the name — a
+        // client's tool to name, or "unknown" —: one counter for all of them, as of a model with no MODEL_MAP entry.
+        bump(report, 'app.functionDeltaDropped')
     } else if (level === 'ERROR' || level === 'WARN') {
         bump(report, `app.unclassified.${level}`)
         // What the message is, without the account in it: a log owes nobody those.
