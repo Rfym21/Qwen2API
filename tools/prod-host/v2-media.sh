@@ -10,6 +10,7 @@
 # /root/v2-pong.sh. The admin key is read inside the container and never printed; JWTs are
 # masked in what is shown.
 #   bash /root/v2-media.sh dry      /api/getAllAccounts on loopback — nothing goes to qwen.ai
+#   bash /root/v2-media.sh rehearse the five calls' paths and body bytes, the png and the code word — no request into the app
 #   bash /root/v2-media.sh pong     one text "pong" (the control: the working path is whole)
 #   bash /root/v2-media.sh image    POST /v1/images/generations
 #   bash /root/v2-media.sh video    POST /v1/videos (minutes: the client waits up to 25)
