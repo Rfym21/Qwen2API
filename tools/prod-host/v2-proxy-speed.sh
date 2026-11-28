@@ -4,14 +4,16 @@
 #   9e094f1190c981b127b930c417685b990b1f1e6da06afd37c8169620aac5a1d4
 # Since 28.11.2026 this file is the source too (Qwen2API-9gu, item 4); docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy differs from the
-# host original by these comment lines only: checked before it was taken in — addresses of
+# host original by these comment lines and by one line of its own (Qwen2API-9gu, item 4): the
+# mask takes an account address with a local part of one or two characters too, as every copy
+# here does. Checked before it was taken in — addresses of
 # private ranges, names of the owner's hosts, keys, tokens — none is in it, nor a uuid but the
 # application's own name, which every copy here has; the proxies' credentials are read on the
 # host, from the file the header below names, and reach the container through stdin.
 # It sends nothing into the app and reads no container's log: the common minute barrier of the
-# other scripts here is not its to carry, nor is their mask. An account comes out of it as the
-# first three characters of its local part and `***@domain` — the script's own doing —, under
-# a mask of the host original's form, which takes a local part of three characters or more.
+# other scripts here is not its to carry. An account comes out of it as the first three
+# characters of its local part and `***@domain` — the script's own doing —, over the mask of
+# the host original's form, which takes a short local part too now.
 # Read-only measurement of the account proxies against neutral hosts — qwen.ai is not touched.
 # For each proxy of the credentials file: the exit address it shows, and the speed of a 200 KB
 # download. The same run for every proxy, so one of them serves as the control for the others.
@@ -103,6 +105,6 @@ i=0
 while IFS= read -r l; do
   i=$((i + 1)); [ -n "$l" ] || continue
   printf '%s\n' "$l" | docker exec -i -e BYTES="$BYTES" "$W" node -e "$JS" 2>&1 \
-    | sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g' | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/' | cut -c1-400
+    | sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g' | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/' | cut -c1-400
   sleep 3
 done < <(tr -d '\r' < "$CREDS" | awk -F '\t' '{ print $3 }' | sort -u | while IFS= read -r p; do printf 'proxy\t-\t%s\n' "$p"; done)

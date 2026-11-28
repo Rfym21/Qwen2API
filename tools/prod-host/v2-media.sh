@@ -4,7 +4,7 @@
 #   e780173505e1e7bdbe69d6d15534b245d9593558184f65c63d59b51d74d212d0
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines and by these comment lines (one of them names the rehearse mode) and by one line of its own (Qwen2API-skb):
+# differs from the host original by these comment lines (one of them names the rehearse mode) and by one line of its own (Qwen2API-skb):
 # what it prints of the logs is masked of account addresses too — it masked JWTs only —, as the runbook
 # says of every script here.
 # Live check of Qwen2API-03v (images, video and files through the worker's page): ONE request

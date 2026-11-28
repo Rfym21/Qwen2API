@@ -4,13 +4,16 @@
 #   e01341cbe0d1f6de62022920511aa5082018ef99f0fd19a27106a8c242695099
 # Since 28.11.2026 this file is the source too (Qwen2API-9gu, item 4); docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy differs from the
-# host original by these comment lines only: checked before it was taken in — addresses of
+# host original by these comment lines and by one line of its own (Qwen2API-9gu, item 4): the
+# mask takes an account address with a local part of one or two characters too, as every copy
+# here does. Checked before it was taken in — addresses of
 # private ranges, names of the owner's hosts, keys, tokens — none is in it, nor a uuid but the
 # application's own name, which every copy here has; the proxy and its credentials are read on
 # the host, from the file the header below names, and reach the container through stdin.
 # It sends nothing into the app and reads no container's log: the common minute barrier of the
-# other scripts here is not its to carry (Qwen2API-9gu, item 5, gave it to v2-pong.sh), nor is
-# their mask — no account is in what it prints. Its one load of a public page of chat.qwen.ai
+# other scripts here is not its to carry (Qwen2API-9gu, item 5, gave it to v2-pong.sh). No
+# account is in what it prints; the mask of the host original's form that its output goes
+# through takes a short local part too now. Its one load of a public page of chat.qwen.ai
 # is a visit to qwen.ai all the same: one probe at a time.
 # One instrumented, anonymous probe of a proxy against the public sign-in page of chat.qwen.ai:
 # the worker's own browser with an EMPTY temporary profile — no account, no credentials are typed.
@@ -106,5 +109,5 @@ JS
 )
 printf '%s\n' "$LINE" | docker exec -i -e NODE_PATH=/app/node_modules "$W" node -e "$JS" 2>&1 \
   | sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/' | cut -c1-400
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/' | cut -c1-400
 echo "chromium processes in the worker after the probe: $(docker exec "$W" sh -c 'ls -l /proc/*/exe 2>/dev/null | grep -i -c chrom')"
