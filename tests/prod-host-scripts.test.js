@@ -109,3 +109,98 @@ test('every script that reads a container’s log masks account addresses, and a
     }
     assert.ok(readers >= 10, `${readers} scripts read a container's log`)
 })
+
+// Qwen2API-9gu, item 5 (2026-11-28): v2-pong.sh live was the one live mode of the host without the common minute
+// barrier. Every copy that sends a request into the app sends one run at a time, 65 s apart by the prod host's own
+// clock: the mark in /root/.v2-media-last, as v2-media.sh has it. The barrier is told by its parts — the mark’s
+// file, a line that reads it, a line that writes it, the refusal —, and, where it is a function, by as many lines
+// that call it as the script starts clients; where it stands in the script’s own way, by its place before the request.
+
+const SENDERS = ['v2-abort-media.sh', 'v2-abort.sh', 'v2-media.sh', 'v2-pong.sh', 'v2-stream.sh']
+
+test('every script that sends a request into the app carries the common minute barrier', () => {
+    const senders = []
+    for (const name of fs.readdirSync(scripts).filter(name => name.endsWith('.sh'))) {
+        const commands = fs.readFileSync(path.join(scripts, name), 'utf8').split('\n').filter(line => !line.startsWith('#'))
+        // A request into the app is told by its route, be it one of those the scripts send today or another.
+        if (!commands.some(line => /\/v1\/[a-z]/.test(line))) continue
+        senders.push(name)
+        const what = commands.join('\n')
+        const first = pattern => commands.findIndex(text => pattern.test(text))
+        const last = pattern => commands.findLastIndex(text => pattern.test(text))
+        assert.match(what, /^LAST=\/root\/\.v2-media-last$/m, `${name}: the mark’s file`)
+        assert.ok(first(/cat "\$LAST"/) >= 0, `${name}: the mark is read`)
+        assert.match(what, /> "\$LAST"/, `${name}: the mark is written`)
+        // The refusal ends the script with 3 — on the same line, or up to two lines later: a script may take its
+        // temporary file away in between.
+        assert.match(what, /REFUSED: \$left s are left of the minute between two live requests(?:[^\n]*\n){0,2}[^\n;]*;?\s*exit 3/, `${name}: the refusal`)
+        if (what.includes('barrier() {')) {
+            // The barrier is a function here: it is called once for every line that starts a client — one call less,
+            // and that mode sends free of it. (The function’s own line has it followed by a bracket, not a space.)
+            const calls = commands.filter(text => /^\s*barrier$/.test(text)).length
+            const starts = commands.filter(text => /(^|[\s;])start_client /.test(text)).length
+            assert.ok(calls > 0, `${name}: the barrier is called`)
+            assert.equal(calls, starts, `${name}: ${calls} calls of the barrier for ${starts} clients started`)
+        } else {
+            // The barrier stands in the script’s own way: the mark is read before the last line that asks for the
+            // client — the live request’s.
+            assert.ok(first(/cat "\$LAST"/) < last(/docker exec -e MODE=/), `${name}: the mark is read before the request is asked for`)
+        }
+    }
+    assert.deepEqual(senders.sort(), SENDERS, 'the scripts that send a request into the app — a new one carries the barrier too')
+})
+
+test('v2-pong.sh: dry does not touch the barrier; live passes it and marks the minute — a second live run inside it is refused and sends nothing', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-pong-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const here = name => path.join(dir, name).replace(/\\/g, '/')
+    const lines = read('tools/prod-host/v2-pong.sh').split('\n')
+    // The script as it is, with lines put in after two of its own: docker writes down what it is asked instead of
+    // running; cat — which only the barrier calls — writes down what it reads, and reads it; and the mark goes to
+    // this directory, not to /root. An anchor that is not in the script any more stops the test before it runs.
+    const inject = (into, anchor, extra) => {
+        assert.equal(into.filter(line => line === anchor).length, 1, `one line «${anchor}» in v2-pong.sh`)
+        return into.flatMap(line => line === anchor ? [line, ...extra] : [line])
+    }
+    const script = here('pong.sh')
+    fs.writeFileSync(script, inject(inject(lines, 'set -u', [
+        `docker() { printf '%s\\n' "$*" >> "${here('calls')}"; }`,
+        `cat() { printf 'cat %s\\n' "$*" >> "${here('calls')}"; command cat "$@"; }`
+    ]), 'LAST=/root/.v2-media-last', [`LAST=${here('last')}`]).join('\n'))
+    const run = mode => spawnSync('bash', [script, mode], { encoding: 'utf8' })
+    const calls = () => fs.existsSync(here('calls')) ? fs.readFileSync(here('calls'), 'utf8') : ''
+    // What docker was asked for begins a line of the record: the client is `exec -e MODE=…`, once a run that sent it.
+    const sent = () => calls().split('\n').filter(line => line.startsWith('exec -e MODE=')).length
+    const markAgo = seconds => fs.writeFileSync(here('last'), `${Math.floor(Date.now() / 1000) - seconds}\n`)
+    const refused = output => /REFUSED: \d+ s are left of the minute between two live requests/.test(output)
+
+    const dry = run('dry')
+    assert.equal(dry.status, 0, dry.stderr)
+    assert.match(calls(), /exec -e MODE=dry/)
+    assert.equal(fs.existsSync(here('last')), false, 'dry leaves no mark')
+    assert.doesNotMatch(calls(), /^cat /m, 'and does not read one')
+    const before = sent()
+
+    assert.equal(run('live').status, 0, 'the first live request goes')
+    assert.equal(sent(), before + 1)
+    assert.ok(Math.abs(Number(fs.readFileSync(here('last'), 'utf8')) - Date.now() / 1000) < 60, 'the mark is the time of the request')
+
+    const second = run('live')
+    assert.equal(second.status, 3, second.stdout)
+    assert.ok(refused(second.stdout), second.stdout)
+    assert.equal(sent(), before + 1, 'the second live request inside the minute was not sent')
+
+    markAgo(30)
+    const soon = run('live')
+    assert.equal(soon.status, 3, soon.stdout)
+    assert.equal(sent(), before + 1, 'the mark of half a minute ago still holds the request')
+
+    markAgo(100)
+    assert.equal(run('live').status, 0, 'the mark of 100 s ago does not')
+    assert.equal(sent(), before + 2)
+
+    // A mode that is not dry is the live request for this script, a mistyped one too: it is behind the barrier as well.
+    const mistyped = run('liev')
+    assert.equal(mistyped.status, 3, mistyped.stdout)
+    assert.equal(sent(), before + 2, 'a mistyped mode sends nothing inside the minute')
+})
