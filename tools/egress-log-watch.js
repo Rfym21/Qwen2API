@@ -74,6 +74,18 @@
  * among the accepted. Seen live once, on 2026-11-24 — a stream the page made
  * as an XMLHttpRequest, answered with the punish envelope under status 200 —
  * and none recorded since the stream is a fetch (Qwen2API-3ue.9).
+ *
+ * Since Qwen2API-skb (2026-11-28) a WARN that the app dropped what qwen.ai's
+ * answer carried in the role of a function is named instead of listed as
+ * unknown — `app.functionDeltaDropped`: seen under a long stream of numbers
+ * while the model called code_interpreter, once on 27.11 and twice on 28.11.
+ * The phase and the name the line says go into no name of a counter, and the
+ * verdict does not move. And a session the app could not save is complained
+ * of: since the image with Qwen2API-jwh (2026-11-28) an account added again
+ * keeps its session from its sign-in, so the line is no longer the price of
+ * an account added again — each is a sign-in after a restart. Both lines that
+ * say it are counted there, a session's and a token's; and not where the app
+ * saves nothing (DATA_SAVE_MODE=none, as its start record says).
  */
 
 // Terminal colors, as the logger writes them on a console.
@@ -81,9 +93,10 @@ const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
 const WORKER_LINE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) (request|egress-stream|egress|resident-open|resident-close|resident-shutdown|token-refresh|resident-wait|page-load|renew|session|silent-renew|signin-worker|stopping|forget)\b ?(.*)$/
 const APP_LINE = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(ERROR|WARN|INFO|SUCCESS|DEBUG)\] \[([^\]]+)\] ?(.*)$/
 // The app's start-up record prints its flags as an object on the lines after
-// it. The app runs on Bun, which quotes strings with double quotes; Node, on
-// a developer's machine, with single ones.
-const FLAG_LINE = /^ {2}(chatCreationTransport|completionsTransport): (["'])([a-z]+)\2,?$/
+// it, and its data save mode (src/server.js): where nothing is meant to be
+// saved, a session that was not saved is no defect (complaints). The app runs on Bun,
+// which quotes strings with double quotes; Node, on a developer's machine, with single ones.
+const FLAG_LINE = /^ {2}(chatCreationTransport|completionsTransport|dataSaveMode): (["'])([a-z]+)\2,?$/
 
 const CHATS_NEW = '/api/v2/chats/new'
 // What the worker's log says of an answer that was a WAF challenge page, and
@@ -481,9 +494,10 @@ function readAppLine(report, level, message, at) {
         bump(report, `app.recoveryFailed.${(/\): ([A-Za-z_]+)/.exec(message) || [null, 'error'])[1]}`)
     } else if (message.includes('v2 会话失效')) {
         bump(report, 'app.sessionDropped')
-    } else if (message.startsWith('v2 会话持久化失败 (')) {
-        // A session was not saved to storage (src/utils/v2-session-persistence.js): it costs a sign-in after a
-        // restart, not this request. The account on the line goes nowhere.
+    } else if (message.startsWith('v2 会话持久化失败 (') || message.startsWith('v2 会话 токен принят в памяти, но не сохранён (')) {
+        // A session was not saved to storage (src/utils/v2-session-persistence.js) — the session of a sign-in or of a recovery,
+        // or the token the account's record was to follow —: it costs a sign-in after a restart, not this request, and since the
+        // image with Qwen2API-jwh it is a defect, complained of when the feed is over (complaints). The account on the line goes nowhere.
         bump(report, 'app.sessionNotSaved')
     } else if (message.includes('v2 полный вход отложен')) {
         bump(report, 'app.reloginDeferred')
@@ -535,6 +549,12 @@ function readAppLine(report, level, message, at) {
         // The app had the worker forget a removed account, and its browser profile goes after a pause
         // (Qwen2API-t8s; src/utils/account.js): the worker's own `forget` lines say what came of it.
         bump(report, 'app.forgetProfileDeferred')
+    } else if (message.startsWith('Dropped upstream role:function delta with phase "')) {
+        // The app dropped what qwen.ai's answer carried in the role of a function (src/utils/chat-helpers.js): an
+        // injection of the platform's, never the model's answer. Seen live on 27.11 and on 28.11, under a long
+        // stream of numbers while the model called code_interpreter. The line says the phase and the name — a
+        // client's tool to name, or "unknown" —: one counter for all of them, as of a model with no MODEL_MAP entry.
+        bump(report, 'app.functionDeltaDropped')
     } else if (level === 'ERROR' || level === 'WARN') {
         bump(report, `app.unclassified.${level}`)
         // What the message is, without the account in it: a log owes nobody those.
@@ -726,6 +746,14 @@ function complaints(report) {
         why.push(`${leftNow + leftLater || notRemoved} forgotten account(s): the browser profile could not be removed (${byName.join(', ')})`)
     }
     if (count('forget.mark.unreadable')) why.push(`${count('forget.mark.unreadable')} mark(s) of a deletion put off could not be read`)
+    // A session the app could not save to storage (src/utils/v2-session-persistence.js; Qwen2API-2ae). Since the image with
+    // Qwen2API-jwh — on production from 2026-11-28 — an account added again keeps its session from its sign-in, and the line
+    // is a defect: each is a sign-in after a restart. In logs older than that image it was the price of an account added
+    // again; the counter reads it the same way there, for nothing on the line says which image wrote it. Not where nothing is
+    // meant to be saved: with DATA_SAVE_MODE=none storage answers false to every session (src/utils/data-persistence.js,
+    // saveV2Session), and the line is the mode's. The mode is read off the app's start record when the feed has it; without
+    // it the line is complained of — production saves to a file.
+    if (count('app.sessionNotSaved') && report.flags?.dataSaveMode !== 'none') why.push(`${count('app.sessionNotSaved')} session(s) the app could not save: each costs a sign-in after a restart`)
     // Per account the limits are one reload in 30 s and one sign-in in 60 s; logs
     // name no account, so this is the weaker bound over all of them together.
     if (minutes !== null) {

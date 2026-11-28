@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run only on the authorized host; one copied session, identity requests only."""
+# PROD_DNS_SIDECAR_IP: the resolver's address on the Docker network (the repository is public).
 import base64,json,os,pathlib,secrets,subprocess,time,urllib.request,urllib.parse
 ROOT=pathlib.Path('/root/qwen-session-egress-longwait-20261121')
 PREVIOUS=pathlib.Path('/root/qwen-prod-doh-diagnostic-20261120')
@@ -8,6 +9,7 @@ APP='qwen2api-session-profile-longwait-20261121'
 RESOLVER='qwen2api-prod-doh-resolver-20261120'
 IMAGE='sha256:ba61eb69855445944896f43627ac467456a08e1f0303658785578f7b41cf6794'
 PORT=23221
+DNS_IP=os.environ['PROD_DNS_SIDECAR_IP']
 
 def docker(*args):
  r=subprocess.run(['docker',*args],text=True,capture_output=True,timeout=30)
@@ -43,7 +45,7 @@ def main():
  summary={'utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'same_session_as_previous_diagnostic':True,'original_account_uniquely_matched':True,'original_proxy_scheme':'http','password_copied':False,'generation_requests':0,'remaining_session_seconds':round(claims['exp']-time.time())};save('setup-safe.json',summary);emit(summary)
  try:
   docker('start',RESOLVER)
-  docker('run','-d','--name',APP,'--label','qwen-diagnostic=session-egress-20261121','--network','m04skwsg8kck8ckwkc04ssss','--dns','172.23.254.53','--restart','no','--read-only','--cap-drop','ALL','--user','1000:1000','--memory','256m','--cpus','1','--pids-limit','128','--log-driver','none','--tmpfs','/tmp:rw,noexec,nosuid,size=16m','--tmpfs','/app/logs:rw,noexec,nosuid,uid=1000,gid=1000,size=8m','--tmpfs','/app/caches:rw,noexec,nosuid,uid=1000,gid=1000,size=16m','--env-file',str(env),'-v',str(data)+':/app/data','-v',str(PREVIOUS/'session-profile-once.cjs')+':/observer.cjs:ro','-p','127.0.0.1:'+str(PORT)+':3000',IMAGE)
+  docker('run','-d','--name',APP,'--label','qwen-diagnostic=session-egress-20261121','--network','m04skwsg8kck8ckwkc04ssss','--dns',DNS_IP,'--restart','no','--read-only','--cap-drop','ALL','--user','1000:1000','--memory','256m','--cpus','1','--pids-limit','128','--log-driver','none','--tmpfs','/tmp:rw,noexec,nosuid,size=16m','--tmpfs','/app/logs:rw,noexec,nosuid,uid=1000,gid=1000,size=8m','--tmpfs','/app/caches:rw,noexec,nosuid,uid=1000,gid=1000,size=16m','--env-file',str(env),'-v',str(data)+':/app/data','-v',str(PREVIOUS/'session-profile-once.cjs')+':/observer.cjs:ro','-p','127.0.0.1:'+str(PORT)+':3000',IMAGE)
   for _ in range(40):
    try:
     with request(key,'/api/setAutoRefresh',{'autoRefresh':False},timeout=1) as r:assert r.status==200
@@ -59,7 +61,7 @@ def main():
   if normalized.get('authorization')!='Bearer '+source['token']:raise RuntimeError('stock profile does not match diagnostic token')
   helper='sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e'
   payload={'headers':profile,'proxy':proxy,'token':source['token']}
-  command=['docker','run','--rm','-i','--name','qwen2api-session-egress-client-20261121','--network','m04skwsg8kck8ckwkc04ssss','--dns','172.23.254.53','--read-only','--cap-drop','ALL','--user','65534:65534','--memory','96m','--cpus','0.5','--pids-limit','64','--log-driver','none','-v',str(PREVIOUS/'session-egress-client.py')+':/probe.py:ro',helper,'python','/probe.py']
+  command=['docker','run','--rm','-i','--name','qwen2api-session-egress-client-20261121','--network','m04skwsg8kck8ckwkc04ssss','--dns',DNS_IP,'--read-only','--cap-drop','ALL','--user','65534:65534','--memory','96m','--cpus','0.5','--pids-limit','64','--log-driver','none','-v',str(PREVIOUS/'session-egress-client.py')+':/probe.py:ro',helper,'python','/probe.py']
   # Credentials travel only through local stdin into the isolated helper process.
   result=subprocess.run(command,input=json.dumps(payload),text=True,capture_output=True,timeout=50)
   if result.returncode:raise RuntimeError('independent diagnostic client failed')

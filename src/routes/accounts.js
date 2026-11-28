@@ -649,12 +649,14 @@ router.post('/forceRefreshAllAccounts', adminKeyVerify, async (req, res) => {
  * @returns {{
  *   accounts: Array<{
  *     email: string,
+ *     lastUsed: number|null,
  *     stats: { chat: {input,output}, cli: {calls,input,output} },
  *     cliRequestNumber: number,
  *     status: { kind: string, cli: string, cooldownEndsAt: number|null, lastErrorAt: number|null, lastErrorCode: string|number|null }
  *   }>,
  *   cliQuotaLimit: number
  * }}
+ * lastUsed — when the rotator took the account last, in ms; null: not once since the app's start
  */
 router.get('/accountStats', adminKeyVerify, async (req, res) => {
   try {
@@ -668,8 +670,11 @@ router.get('/accountStats', adminKeyVerify, async (req, res) => {
       const rotatorRecord = usageStats[email] || {}
       const cliState = getAccountCliState(account, rotatorRecord, now)
 
+      // When the rotator took the account last, as it keeps it (Qwen2API-i3p, item 3): the host scripts tell
+      // by it which account a request will go to — the list's order is not the rotator's.
       return {
         email,
+        lastUsed: rotatorRecord.lastUsed || null,
         ...cliState
       }
     })

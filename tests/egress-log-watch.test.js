@@ -481,6 +481,9 @@ test('the shapes it reads are the shapes the code prints', () => {
         [read('src/controllers/chat.js'), "logger.error('OpenAI 非流式 Agent 回合处理失败', 'AGENT', '', error)"],
         [read('src/controllers/anthropic.js'), "logger.error('Anthropic Messages 处理错误', 'ANTHROPIC', '', error)"],
         [persistence, 'logger.warn(`v2 会话持久化失败 (${email})——重启后需重新登录`, \'V2SESSION\')'],
+        // Since Qwen2API-skb (2026-11-28): the token the account's record was to follow and did not, and the mode the start record names.
+        [persistence, 'v2 会话 токен принят в памяти, но не сохранён (${email})——после рестарта нужен повторный вход'],
+        [read('src/server.js'), 'dataSaveMode: config.dataSaveMode,'],
         [request, "logger.error(`发送聊天请求失败: 账户额度已耗尽`, 'REQUEST', '', lastError.message)"],
         [request, 'logger.error(`发送聊天请求失败: completions через signin-worker не прошёл (${lastError.workerCode}): ${lastError.message}`, \'REQUEST\')'],
         [request, "logger.error('发送聊天请求失败', 'REQUEST', '', lastError.message)"],
@@ -507,7 +510,9 @@ test('the shapes it reads are the shapes the code prints', () => {
         [worker, "`profile not removed after the pause (${error.code || 'error'})`"],
         [worker, "`profile ${profile} after the pause (${sessions.size} sessions)`"],
         [worker, "'a mark could not be read: its profile stays as it is'"],
-        [worker, "'a mark that names no profile of its own was left alone'"]
+        [worker, "'a mark that names no profile of its own was left alone'"],
+        // Since Qwen2API-skb (2026-11-28): what the app says of a function-role delta it dropped.
+        [read('src/utils/chat-helpers.js'), 'Dropped upstream role:function delta with phase "${delta.phase}" and name "${interceptedName}"']
     ]
     for (const [source, template] of printed) assert.ok(source.includes(template), `reworded: ${template}`)
 })
@@ -873,21 +878,48 @@ test('the app’s time, which carries no zone, is read as UTC whatever zone the 
     }
 })
 
-test('a session the app could not save is counted and is no complaint; the account goes nowhere', () => {
-    // src/utils/v2-session-persistence.js: it costs a sign-in after a restart, not this request.
-    const report = watch.summarize([
-        ...STARTUP,
-        ...generation(1),
+// The app's start record as Bun prints it, with the data save mode among its lines (src/server.js): one that saves nothing, one that saves to a file.
+const STARTUP_NONE = [...STARTUP.slice(0, -1), '  dataSaveMode: "none",', '}']
+const STARTUP_FILE = [...STARTUP.slice(0, -1), '  dataSaveMode: "file",', '}']
+
+test('a session the app could not save is counted and said — since the image with Qwen2API-jwh each costs a sign-in after a restart; the account goes nowhere (Qwen2API-2ae; Qwen2API-skb)', () => {
+    // src/utils/v2-session-persistence.js: it costs a sign-in after a restart, not this request. Before the image with
+    // Qwen2API-jwh (on production from 2026-11-28) the line was the price of an account added again, and no complaint;
+    // since it an account added again keeps its session from its sign-in — in 104 minutes of that image, and in the
+    // 5 h 18 min after it, the line did not come once. The counter takes no date from a log: it reads the line as the
+    // defect it is now, in the logs of the older image too. The token an account's record was to follow and did not is
+    // said by a line of its own, and is the same loss.
+    const notSaved = [
         said(MOMENT, 'WARN', 'V2SESSION', '⚠️ v2 会话持久化失败 (kept@example.invalid)——重启后需重新登录'),
-        said(MOMENT, 'WARN', 'V2SESSION', '⚠️ v2 会话持久化失败 (other@example.invalid)——重启后需重新登录')
-    ])
-    assert.equal(report.counts.get('app.sessionNotSaved'), 2)
+        said(MOMENT, 'WARN', 'V2SESSION', '⚠️ v2 会话持久化失败 (other@example.invalid)——重启后需重新登录'),
+        said(MOMENT, 'WARN', 'V2SESSION', '⚠️ v2 会话 токен принят в памяти, но не сохранён (third@example.invalid)——после рестарта нужен повторный вход')
+    ]
+    const report = watch.summarize([...STARTUP, ...generation(1), ...notSaved])
+    assert.equal(report.counts.get('app.sessionNotSaved'), 3)
     noUnknown(report)
-    const { verdict, why, text } = watch.render(report)
-    assert.equal(verdict, 'OK', why.join('\n'))
-    assert.deepEqual(why, [])
-    assert.match(text, /sessionNotSaved {2}2/)
+    const { why, text } = watch.render(report)
+    assert.deepEqual(why, ['3 session(s) the app could not save: each costs a sign-in after a restart'])
+    assert.match(text, /sessionNotSaved {2}3/)
     assert.doesNotMatch(text, /example\.invalid/)
+    // Where the app saves nothing the line is the mode's, not a defect's — as its start record says (src/utils/data-persistence.js:
+    // with DATA_SAVE_MODE=none storage answers false to every session). Said where it saves, and where the record is not in the feed.
+    const none = watch.summarize([...STARTUP_NONE, ...generation(1), ...notSaved])
+    assert.equal(none.counts.get('app.sessionNotSaved'), 3)
+    assert.deepEqual(watch.complaints(none), [])
+    assert.equal(watch.render(none).verdict, 'OK')
+    assert.equal(watch.complaints(watch.summarize([...STARTUP_FILE, ...notSaved])).length, 1)
+    assert.equal(watch.complaints(watch.summarize(notSaved)).length, 1)
+    // Where it is said: after what became of forgotten accounts' profiles, before the lines nobody knows.
+    const withOthers = watch.summarize([
+        notSaved[0],
+        `${workerAt(MOMENT)} forget a mark could not be read: its profile stays as it is`,
+        said(MOMENT, 'ERROR', 'CHAT', '❌ an error nobody classified')
+    ])
+    assert.deepEqual(watch.complaints(withOthers), [
+        '1 mark(s) of a deletion put off could not be read',
+        '1 session(s) the app could not save: each costs a sign-in after a restart',
+        '1 error line(s) this tool does not know (listed below)'
+    ])
 })
 
 test('a chat request that failed on every attempt is counted by what failed, and said — its client got an error', () => {
@@ -1241,9 +1273,10 @@ test('a feed of nothing but WARN lines the tool has learned is judged as it was 
     // Before Qwen2API-j5f these were `app.unclassified.WARN` — itself a count under `app.`: the feed said OK,
     // never NOTHING TO JUDGE (checked against the tool of main 6497438). A line learned moves to a name of its
     // own and moves no verdict; the two lines of the echo stay in, they stand for ERROR lines that were counted.
+    // Not every line learned is silent: a session that was not saved is complained of since Qwen2API-skb.
     const learned = watch.summarize([
-        said(MOMENT, 'WARN', 'V2SESSION', '⚠️ v2 会话持久化失败 (kept@example.invalid)——重启后需重新登录'),
         said(MOMENT, 'WARN', 'MODEL', '⚠️ Model "qwen3-vl-plus" has no MODEL_MAP entry, using "qwen3.8-max" (MODEL_MAP "*" entry)'),
+        said(MOMENT, 'WARN', 'UPSTREAM_NORMALIZER', '⚠️ Dropped upstream role:function delta with phase "code_interpreter" and name "code_interpreter"'),
         said(MOMENT, 'WARN', 'CHAT', REMOVED)
     ])
     assert.equal(watch.render(learned).verdict, 'OK')
@@ -1508,4 +1541,28 @@ test('a refusal’s code is read whole on the line that ends a stream — a brac
         `${at(5)} egress-stream ${COMPLETIONS} -> 200 (900 ms, 1/16 pages)`,
         `${at(5)} egress-stream ${COMPLETIONS} egress_failed (1000 ms) — code x) — code y`
     ])), ['qwen.ai refused 1 stream(s) in the body of a 2xx: x) — code y 1', '1 stream(s) ended with an error'])
+})
+
+// Since Qwen2API-skb (2026-11-28): a WARN the logs of 27.11 and of 28.11 showed, named instead of listed as unknown.
+
+test('what the app dropped of qwen.ai’s function-role deltas is counted — once for every phase and tool — and is no complaint (Qwen2API-2ae; Qwen2API-skb)', () => {
+    // src/utils/chat-helpers.js: what qwen.ai's answer carried in the role of a function is an injection of the
+    // platform's, never the model's answer; the app drops it and says so. As written on 27.11 (rollout-a) under a
+    // long stream of numbers while the model called code_interpreter; twice more on 28.11, the same way.
+    const report = watch.summarize([
+        ...generation(1),
+        said(MOMENT, 'WARN', 'UPSTREAM_NORMALIZER', '⚠️ Dropped upstream role:function delta with phase "code_interpreter" and name "code_interpreter"'),
+        said(MOMENT, 'WARN', 'UPSTREAM_NORMALIZER', '⚠️ Dropped upstream role:function delta with phase "answer" and name "a_client_tool"'),
+        said(MOMENT, 'WARN', 'UPSTREAM_NORMALIZER', '⚠️ Dropped upstream role:function delta with phase "answer" and name "unknown"'),
+        // Another WARN the tool knows, beside: the one counter is told from any WARN.
+        said(MOMENT, 'WARN', 'MODEL', '⚠️ Model "qwen3-vl-plus" has no MODEL_MAP entry, using "qwen3.8-max" (MODEL_MAP "*" entry)')
+    ])
+    assert.equal(report.counts.get('app.functionDeltaDropped'), 3)
+    assert.equal(report.counts.get('app.modelMapFallback'), 1)
+    noUnknown(report)
+    const { why, text } = watch.render(report)
+    assert.deepEqual(why, [])
+    // Neither a phase nor a tool's name is a name of a counter.
+    assert.match(text, /functionDeltaDropped {2}3/)
+    assert.doesNotMatch(text, /code_interpreter|a_client_tool/)
 })

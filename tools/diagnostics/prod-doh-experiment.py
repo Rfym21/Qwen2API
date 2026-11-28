@@ -2,6 +2,8 @@
 """Run ONLY on the explicitly authorized diagnostic host. Never prints credentials.
 A separate DNS sidecar forwards Qwen DNS wire messages over verified HTTPS.
 The application executable is the exact existing production image, unmodified.
+The addresses of the network come from the environment (the repository is public):
+PROD_DNS_SIDECAR_IP, PROD_DNS_UPSTREAM.
 """
 import base64, concurrent.futures, hashlib, http.client, json, os, pathlib
 import secrets, socket, struct, subprocess, sys, time, urllib.request
@@ -13,7 +15,8 @@ NAMES = {'resolver': 'qwen2api-prod-doh-resolver-20261120',
          'control': 'qwen2api-prod-dns-baseline-20261120',
          'doh': 'qwen2api-prod-doh-diagnostic-20261120'}
 PORTS = {'control': 23213, 'doh': 23214}
-DNS_IP = '172.23.254.53'
+DNS_IP = os.environ['PROD_DNS_SIDECAR_IP']
+DNS_UPSTREAM = os.environ['PROD_DNS_UPSTREAM']
 HELPER = 'sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e'
 RESOLVER = r'''
 import concurrent.futures, http.client, json, socket, socketserver, ssl, struct, threading, time
@@ -58,7 +61,7 @@ def exchange(query):
    print(json.dumps({'utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'qname':name,'qtype':qtype,'transport':'verified-https','rcode':data[3]&15,'answers':answers}),flush=True)
    return data
   with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
-   s.settimeout(3);s.connect(('10.20.0.151',53));s.send(query);return s.recv(65535)
+   s.settimeout(3);s.connect(('__DNS_UPSTREAM__',53));s.send(query);return s.recv(65535)
  except Exception as exc:
   print(json.dumps({'resolver_error':type(exc).__name__}),flush=True)
   return query[:2]+struct.pack('!HHHHH',0x8182,1,0,0,0)+query[12:]
@@ -121,7 +124,7 @@ def setup():
   if subprocess.run(['docker','container','inspect',name],capture_output=True).returncode==0:raise RuntimeError('diagnostic name already exists')
  ROOT.mkdir(mode=0o700)
  save('production-baseline.json',identity(baseline))
- (ROOT/'resolver.py').write_text(RESOLVER,encoding='utf-8');(ROOT/'resolver.py').chmod(0o644)
+ (ROOT/'resolver.py').write_text(RESOLVER.replace('__DNS_UPSTREAM__',DNS_UPSTREAM),encoding='utf-8');(ROOT/'resolver.py').chmod(0o644)
  source=json.loads(pathlib.Path('/data/coolify/applications/m04skwsg8kck8ckwkc04ssss/data/data.json').read_text())
  candidates=[]
  for account in source['accounts']:

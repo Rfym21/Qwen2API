@@ -1,0 +1,5 @@
+# These files go to the prod host byte for byte, and their sha256 is compared there
+# (tools/prod-host/fetch-logs.sh; the runbook's «Скрипты хоста в репозитории»): LF in
+# every working tree, whatever the platform — a script with CRLF does not run on the host.
+*.sh text eol=lf
+*.js text eol=lf

@@ -4,7 +4,9 @@
 #   164cab27cedfc98ca39ac601c8d9d006a0c41435fdab34bedbbb6068c5b525ea
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by these comment lines and by one line of its own (Qwen2API-skb):
+# what it prints of the logs is masked of account addresses too — it masked JWTs only —, as the runbook
+# says of every script here.
 # Live check of Qwen2API-mxs (a client leaving closes its upstream): ONE streaming request
 # into the app, read to the first frames of the answer, then the connection is cut by the
 # client. Shaped after /root/v2-media.sh: the same minute barrier (/root/.v2-media-last), the
@@ -24,7 +26,7 @@ Q=$(docker ps --format '{{.Names}}' | grep "$S" | grep -v -E 'signin-worker|dnsp
 W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +%FT%TZ
 
-mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g'; }
+mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g'; }
 worker_log() {
   echo "--- worker log ($1)"
   docker logs --since "$1" "$W" 2>&1 | mask | grep -a -E 'resident-open|resident-close|egress|renew|session|challenge|kept|page_|egress_|error|Error' | tail -n 70 | cut -c1-230

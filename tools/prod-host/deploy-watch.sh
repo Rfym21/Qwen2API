@@ -4,8 +4,9 @@
 #   7637a2faf59c34fbb96859434125ee2e60946428e3d414b2d217edebb0f2dacf
 # It runs on the development machine, not on the prod host. Since 28.11.2026 this
 # file is the source; docs/prod-hybrid-deploy.md, «Скрипты хоста в репозитории»,
-# tells of it. The copy differs from the original by these comment lines and by
-# the helper's path, which the original had as a literal (COOLIFY_HELPER below).
+# tells of it. The copy differs from the original by these comment lines, by
+# the helper's path — COOLIFY_HELPER below; since Qwen2API-skb the repository's
+# coolify.sh by default — and by the directory it writes to (COOLIFY_OUT below).
 # After the merge into production: wait for the deployment the webhook should create; if there is
 # none within WAIT seconds, say so and stop — the caller then starts one through the API
 # (POST /deploy, force false, no Stop; Qwen2API-8kk). Then follow the deployment to its end and
@@ -13,16 +14,17 @@
 #   bash deploy-watch.sh <AFTER, ISO time of the merge> [wait seconds for the webhook, 180] [deployment uuid]
 set -u
 # The helper sets CT (the Coolify API token), CB (the API's address, …/api/v1) and
-# APP (the application's uuid). It is a file of the development machine and is not
-# in the repository; COOLIFY_HELPER names it. Where the token lives —
-# «Переменные» in docs/prod-hybrid-deploy.md.
-HELPER=${COOLIFY_HELPER:-/c/temp/qwen-e4-live/coolify.sh}
+# APP (the application's uuid): coolify.sh of this directory, which has them from
+# the environment (COOLIFY_TOKEN_FILE, COOLIFY_API, COOLIFY_APP — the runbook's
+# «Скрипты хоста в репозитории»); COOLIFY_HELPER names another file to source.
+HELPER=${COOLIFY_HELPER:-$(cd "$(dirname "$0")" && pwd)/coolify.sh}
+[ -r "$HELPER" ] || { echo "the helper is not there: $HELPER"; exit 2; }
 . "$HELPER"
-[ -n "$CT" ] || { echo "no Coolify token"; exit 2; }
+[ -n "${CT:-}" ] || { echo "no Coolify token — the helper said what is amiss"; exit 2; }
 AFTER=${1:?after}
 WAIT=${2:-180}
 UUID=${3:-}
-OUT=/tmp/v2run/deploy-watch
+OUT=${COOLIFY_OUT:-${TMPDIR:-/tmp}/qwen2api-coolify}
 mkdir -p "$OUT"
 api() { curl -s -m 60 -H "Authorization: Bearer $CT" -H "Accept: application/json" "$CB$1"; }
 
