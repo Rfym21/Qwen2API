@@ -4,7 +4,8 @@
 #   2cc195dbf3d7f1128e1be5a3bec743d9d131cedd27fa5fb26509e201d554cdeb
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by one line of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # Live check of Qwen2API-3ue.10 and of l7x "a cut while the model is silent": ONE request into the
 # app, the connection is cut by the client at a chosen moment, then the logs say what the worker and
 # the app made of it. Shaped after /root/v2-abort.sh: the same minute barrier (/root/.v2-media-last),
@@ -35,7 +36,7 @@ date -u +%FT%TZ
 
 mask() {
   sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
   | sed -E 's/\x1b\[[0-9;]*m//g; s/(key=)[A-Za-z0-9_.-]+/\1<redacted>/g' | cut -c1-360
 }
 worker_log() {

@@ -4,7 +4,8 @@
 #   4d80c2881e61269b301f86fa19e0556788ba540ae819009c8ef63297b9739207
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by two lines of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # Add accounts to the application through its own admin API — what the panel's "add account" does —
 # from inside the app container: POST /api/setAccount {email, password, proxy}. ONE account per run.
 # The admin key is read inside the container and never printed. The credentials come from a mode-600
@@ -34,10 +35,10 @@ SECRETS=$(tr -d '\r' < "$CREDS" | awk -F '\t' 'NF >= 2 { print $2 }' | sort -u |
 mask() {
   sed -E "$SECRETS" \
   | sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
   | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-330
 }
-masked_email() { printf '%s' "$1" | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/'; }
+masked_email() { printf '%s' "$1" | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/'; }
 proxy_host() { printf '%s' "$1" | sed -E 's#^[a-z0-9]+://([^@]*@)?##'; }
 line_of() { tr -d '\r' < "$CREDS" | awk -F '\t' -v n="$1" 'NR == n { print; exit }'; }
 

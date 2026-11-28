@@ -4,7 +4,9 @@
 #   aa2e258c5b1dce7c2113db898bd440f70af6758a2d3d3bf8d639c882851cec2b
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by these comment lines and by two lines of its own (Qwen2API-skb):
+# what it prints of the logs is masked of account addresses too — it masked JWTs only —, as the runbook
+# says of every script here.
 # Runbook step 5: ONE request into the app (POST /v1/chat/completions, stream), then the logs
 # that say what the worker and the app made of it. The admin key is read inside the container
 # and never printed; JWTs are masked in what is shown.
@@ -50,6 +52,6 @@ try {
 } catch (e) { console.log("FETCH ERR", e.message, at()) }
 '
 echo '--- worker log (last 6 min)'
-docker logs --since 6m "$W" 2>&1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g' | tail -n 24 | cut -c1-200
+docker logs --since 6m "$W" 2>&1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' | tail -n 24 | cut -c1-200
 echo '--- app log (last 6 min: chat creation, egress, session lines)'
-docker logs --since 6m "$Q" 2>&1 | grep -a -E 'chat creation failed|signin-worker|v2 |chat challenge|completions|upstream_|发送聊天请求|COMPLETIONS_TRANSPORT|CHAT_CREATION_TRANSPORT' -A1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g' | tail -n 40 | cut -c1-220
+docker logs --since 6m "$Q" 2>&1 | grep -a -E 'chat creation failed|signin-worker|v2 |chat challenge|completions|upstream_|发送聊天请求|COMPLETIONS_TRANSPORT|CHAT_CREATION_TRANSPORT' -A1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' | tail -n 40 | cut -c1-220

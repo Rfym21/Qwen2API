@@ -4,7 +4,8 @@
 #   0e80cb927ade4f42f4fc0fbffa85d828ce98cddbc8ad1fde94302b30a52528fc
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by one line of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # Runbook step 2 for the image of this rollout, read-only: what the prod stack is now.
 #   bash /root/v2-step2.sh <full image tag, e.g. the merge commit in production>
 set -u
@@ -15,7 +16,7 @@ W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +%FT%TZ
 mask() {
   sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
   | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-400
 }
 echo "=== 1. the runbook's own check"

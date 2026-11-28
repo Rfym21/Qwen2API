@@ -4,7 +4,8 @@
 #   72c1a28f5fcc7dc36bca25416c0efcb57f3fc5724ba0c6edd88fe53c1cf3baa7
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by two lines of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # Accounts of the application and direct calls to the signin worker, for the live checks of the
 # rollout. Everything runs inside the app container: the admin key and the worker secret are read
 # there and never printed; an account is named by its number in /api/getAllAccounts and its email
@@ -30,7 +31,7 @@ W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +%FT%TZ
 mask() {
   sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
   | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-360
 }
 log_lines() { # WINDOW
@@ -45,7 +46,7 @@ COMMON_JS=$(cat <<'JS'
 const mask = s => String(s)
   .replace(/eyJ[A-Za-z0-9_.-]+/g, "<jwt>")
   .replace(/(:\/\/[^:/@ ]+:)[^@ ]+@/g, "$1<redacted>@")
-  .replace(/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/g, "$1***@$2")
+  .replace(/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/g, "$1***@$2")
 const say = (...parts) => console.log(...parts.map(p => typeof p === "string" ? mask(p) : p))
 const admin = { Authorization: "Bearer " + process.env.API_KEY }
 const worker = { "content-type": "application/json", authorization: "Bearer " + process.env.SIGNIN_WORKER_TOKEN }

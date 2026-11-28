@@ -4,7 +4,8 @@
 #   0c99e30a796d1ecd475662e18c8328719d122cd45005753073f2ae18f0a3e3be
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by three lines of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # The browser profiles left in the worker by accounts that were removed from the application on
 # 21–22.11 (Qwen2API-2l0, item 8, way 1: POST /forget with the worker's secret; the flag
 # SIGNIN_FORGET_DELETES_PROFILE is on, so the profile folder goes). Nothing here reaches qwen.ai:
@@ -22,7 +23,7 @@ PV=/var/lib/docker/volumes/${S}_signin-profiles/_data
 Q=$(docker ps --format '{{.Names}}' | grep "$S" | grep -v -E 'signin-worker|dnsproxy')
 W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +"%Y-%m-%dT%H:%M:%SZ"
-mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' | cut -c1-300; }
+mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' | cut -c1-300; }
 
 TMP=$(mktemp /root/.v2-stale.XXXXXX); chmod 600 "$TMP"
 find "$A/data" -maxdepth 1 -type f -name 'data.json.bak*' 2>/dev/null | while IFS= read -r f; do
@@ -40,14 +41,14 @@ while IFS=$'\t' read -r e id; do grep -q -x -F "$id" "$TMP.now" || printf '%s\t%
 echo "profile folders in the worker: $(ls -d "$PV"/account-* 2>/dev/null | wc -l) | of the application's accounts: $(wc -l < "$TMP.now") | left by removed accounts: $(wc -l < "$TMP.todo")"
 echo "--- left by removed accounts (masked address, folder, date):"
 while IFS=$'\t' read -r e id; do
-  printf '  %s  %s  %s\n' "$(printf '%s' "$e" | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/')" "$id" "$(stat -c '%y' "$PV/$id" | cut -c1-16)"
+  printf '  %s  %s  %s\n' "$(printf '%s' "$e" | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/')" "$id" "$(stat -c '%y' "$PV/$id" | cut -c1-16)"
 done < "$TMP.todo"
 
 if [ "$MODE" = apply ]; then
   if [ "${CONFIRM:-}" != forget ]; then echo "REFUSED: CONFIRM=forget is not set — nothing is forgotten"; rm -f "$TMP" "$TMP.all" "$TMP.now" "$TMP.todo"; exit 3; fi
   echo "--- forgetting them, one at a time:"
   cut -f1 "$TMP.todo" | docker exec -i "$Q" bun -e "$(cat <<'JS'
-const mask = s => String(s).replace(/eyJ[A-Za-z0-9_.-]+/g, "<jwt>").replace(/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/g, "$1***@$2")
+const mask = s => String(s).replace(/eyJ[A-Za-z0-9_.-]+/g, "<jwt>").replace(/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/g, "$1***@$2")
 const input = (await Bun.stdin.text()).replace(/\r/g, "").split("\n").map(s => s.trim()).filter(Boolean)
 for (const email of input) {
   const t = Date.now()

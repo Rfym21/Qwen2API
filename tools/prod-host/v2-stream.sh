@@ -4,7 +4,8 @@
 #   927ae218e18b9efc51911ed6d36d7184c47031103f14ffd0421c23dfab01597f
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by one line of its own (Qwen2API-skb):
+# the mask takes an account address with a local part of one or two characters too.
 # Live checks that need an action while ONE request is in flight, and parallel requests.
 # Shaped after /root/v2-media.sh: the same minute barrier (/root/.v2-media-last), the same masking.
 # The admin key is read inside the container and never printed. A client runs in the background
@@ -39,7 +40,7 @@ if ! docker logs --since "$T_START" "$W" >/dev/null 2>&1; then echo "REFUSED: th
 
 mask() {
   sed -E 's#(://[^:/@ ]+:)[^@ ]+@#\1<redacted>@#g; s/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/[A-Za-z0-9+\/]{80,}/{redacted}/g' \
-  | sed -E 's/([A-Za-z0-9._%+-]{3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
+  | sed -E 's/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g' \
   | sed -E 's/\x1b\[[0-9;]*m//g; s/(key=)[A-Za-z0-9_.-]+/\1<redacted>/g' | cut -c1-380
 }
 logs() {

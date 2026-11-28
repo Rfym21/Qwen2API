@@ -4,7 +4,9 @@
 #   e780173505e1e7bdbe69d6d15534b245d9593558184f65c63d59b51d74d212d0
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines only.
+# differs from the host original by these comment lines and by these comment lines (one of them names the rehearse mode) and by one line of its own (Qwen2API-skb):
+# what it prints of the logs is masked of account addresses too — it masked JWTs only —, as the runbook
+# says of every script here.
 # Live check of Qwen2API-03v (images, video and files through the worker's page): ONE request
 # into the app, then the logs that say what the worker and the app made of it. Shaped after
 # /root/v2-pong.sh. The admin key is read inside the container and never printed; JWTs are
@@ -30,7 +32,7 @@ Q=$(docker ps --format '{{.Names}}' | grep "$S" | grep -v -E 'signin-worker|dnsp
 W=$(docker ps --format '{{.Names}}' | grep "$S" | grep signin-worker)
 date -u +%FT%TZ
 
-mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g'; }
+mask() { sed -E 's/eyJ[A-Za-z0-9_.-]+/<jwt>/g; s/([A-Za-z0-9._%+-]{1,3})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)/\1***@\2/g'; }
 worker_log() {
   echo "--- worker log ($1)"
   docker logs --since "$1" "$W" 2>&1 | mask | grep -a -E 'resident-|egress|renew|session|challenge|kept|page_|egress_|error|Error|token-refresh|page-load|forget' | tail -n 70 | cut -c1-230
