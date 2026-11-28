@@ -4,8 +4,11 @@
 #   927ae218e18b9efc51911ed6d36d7184c47031103f14ffd0421c23dfab01597f
 # Since 28.11.2026 this file is the source; docs/prod-hybrid-deploy.md,
 # «Скрипты хоста в репозитории», says how a copy gets to the host. The copy
-# differs from the host original by these comment lines and by one line of its own (Qwen2API-skb):
-# the mask takes an account address with a local part of one or two characters too.
+# differs from the host original by these comment lines and by two lines of its own. One since
+# Qwen2API-skb: the mask takes an account address with a local part of one or two characters too.
+# One since Qwen2API-ztm: the delay of del-during is read from the third argument, as a number,
+# else 5 s — as the usage below says. It was read from the fourth, which this mode never has, so
+# a delay given to it was ignored, and the wait was the 2 s that belongs to renew-during.
 # Live checks that need an action while ONE request is in flight, and parallel requests.
 # Shaped after /root/v2-media.sh: the same minute barrier (/root/.v2-media-last), the same masking.
 # The admin key is read inside the container and never printed. A client runs in the background
@@ -142,7 +145,7 @@ case "$MODE" in
   del-during)
     [ -n "$N" ] || { echo "usage: del-during <account#> [delay s] (with CONFIRM=delete)"; exit 2; }
     [ "${CONFIRM:-}" = delete ] || { echo "REFUSED: CONFIRM=delete is not set — nothing is deleted"; exit 3; }
-    case "$DELAY" in ''|*[!0-9]*) DELAY=5 ;; esac
+    DELAY=${3:-5}; case "$DELAY" in ''|*[!0-9]*) DELAY=5 ;; esac
     barrier
     echo "one long-thinking stream; account #$N is removed $DELAY s after the head of its stream"
     start_client c think

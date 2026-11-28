@@ -1,6 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 
@@ -34,6 +35,47 @@ test('v2-verify.sh counts the chat requests by a line the app writes', () => {
     assert.match(script, /creation failures \$\(docker logs "\$Q" 2>&1 \| grep -a -c 'Qwen chat creation failed'\)/)
     assert.doesNotMatch(script, /\/v1\/chat/)
     assert.ok(read('src/utils/request.js').includes("logger.network(`发送聊天请求`, 'REQUEST')"), 'reworded: the app\'s line')
+})
+
+// Qwen2API-ztm (found by a reading review on 28.11.2026): `del-during <account#> [delay s, 5]` read its delay from the
+// fourth argument, which the mode never has — a delay given to it was ignored, and the wait was the 2 s of renew-during.
+// The parsing is cut out of the file and run by bash as the script runs it: the preamble’s assignments and the lines
+// of a mode up to its first step that is not about arguments.
+
+// The lines of a script from the one that begins with `from` up to the one that begins with `to`.
+function cut(lines, from, to) {
+    const first = lines.findIndex(line => line.startsWith(from))
+    const last = lines.findIndex((line, i) => i > first && line.startsWith(to))
+    assert.ok(first >= 0 && last > first, `${from} … ${to}`)
+    return lines.slice(first, last).join('\n')
+}
+
+test('v2-stream.sh reads the delay of del-during from the third argument — a number, else 5 s — and renew-during as before', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-stream-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const source = read('tools/prod-host/v2-stream.sh')
+    const lines = source.split('\n')
+    const preamble = cut(lines, 'MODE=${1:?mode}', 'LAST=')
+    const script = path.join(dir, 'args.sh').replace(/\\/g, '/')
+    const delayOf = (mode, args, echo = '"$DELAY"') => {
+        fs.writeFileSync(script, ['set -u', preamble, 'case "$MODE" in', cut(lines, `  ${mode})`, '    barrier'), 'esac', `echo ${echo}`].join('\n') + '\n')
+        const run = spawnSync('bash', [script, mode, ...args], { encoding: 'utf8', env: { ...process.env, CONFIRM: 'delete' } })
+        assert.equal(run.status, 0, `${mode} ${args.join(' ')}: ${run.stderr}`)
+        return run.stdout.trim()
+    }
+    const delays = (mode, calls, echo) => calls.map(args => [args.join(' ') || '(none)', delayOf(mode, args, echo)])
+    // What the usage in the header promises: `del-during <account#> [delay s, 5]`.
+    assert.match(source, /v2-stream\.sh del-during <account#> \[delay s, 5\]/)
+    assert.deepEqual(delays('del-during', [['1', '7'], ['1'], ['1', 'x'], ['1', ''], ['2', '12']]),
+        [['1 7', '7'], ['1', '5'], ['1 x', '5'], ['1 ', '5'], ['2 12', '12']])
+    // renew-during <account#> [story|img] [delay s, 2]: the kind is the third argument there and the delay the fourth,
+    // and they stay so.
+    assert.deepEqual(delays('renew-during', [['1', 'story', '4'], ['1', 'img', '9'], ['1', 'img'], ['1', 'img', 'x'], ['1']], '"$DELAY $KIND"'),
+        [['1 story 4', '4 story'], ['1 img 9', '9 img'], ['1 img', '2 img'], ['1 img x', '3 img'], ['1', '2 story']])
+    // The delay a mode reads is the one it sleeps by: in the lines of the mode there is one sleep, and it is of "$DELAY".
+    for (const mode of ['del-during', 'renew-during']) {
+        assert.deepEqual([...cut(lines, `  ${mode})`, '    ;;').matchAll(/\bsleep ([^;\n]+)/g)].map(match => match[1].trim()), ['"$DELAY"'], `${mode}: the sleep`)
+    }
 })
 
 // Since Qwen2API-skb (2026-11-28), after a reading review: the runbook says of every script here that addresses are masked,
