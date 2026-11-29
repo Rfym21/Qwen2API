@@ -54,8 +54,19 @@
  * for a client that is gone: whether it is, is asked of the request and its socket and of
  * nothing else (utils/client-gone.js), as everywhere.
  *
- * Requests with a stream do not come here. A stream commits with its first frame, and what it
- * delivered cannot be taken back.
+ * A request with a stream gets the same retry (Qwen2API-6qx, 2026-11-29) on one condition: that
+ * its first attempt died before a byte of it reached the client. A stream is not committed by
+ * the request module's answer to it, nor by the headers set on the response — only by its first
+ * write: a frame, a keepalive comment, an error. Until then the client has been told nothing,
+ * exactly as with an answer read whole, and the request can be made once more from its start.
+ * What it gets it for, in practice, is a chats/new that did not come back and qwen.ai's 5xx on the
+ * head of completions; a relay that dies before its first frame is the transport's own retry
+ * (request.js), as it is without a stream. After the first write what went out cannot be taken
+ * back, and the failure is answered as it always was. Whether a byte went out is asked of the
+ * response — res.headersSent, through `spoken` — and of nothing else. A stream's handler lets a
+ * failure out to the retry only from before that first write: it asks `wants` before answering a
+ * failure itself, as the handlers of a whole answer do, and resolves with true once the stream was
+ * delivered to its end.
  */
 
 const { logger } = require('./logger')
@@ -85,6 +96,13 @@ const BROKEN = 'upstream_broke'
 const NETWORK_ERROR = 'network_error'
 const UPSTREAM_5XX = 'upstream_5xx'
 const CHATS_NEW_TIMED_OUT = 'chats_new_timeout'
+
+// How the log lines name the retry — begun, and delivered — of an answer read whole, and of a
+// stream (Qwen2API-6qx). The counter of the logs reads both (tools/egress-log-watch.js).
+const LINES = {
+    whole: ['非流式整体重试', '非流式整体重试成功'],
+    streamed: ['流式整体重试', '流式整体重试成功']
+}
 
 // Injectable, like setRecoveryClockForTests in v2-session-persistence.js and setTimingForTests
 // in browser-egress.js: tests move the clock instead of waiting the budget out, and shorten or
@@ -169,11 +187,19 @@ const CLIENT_LEFT = Symbol('client left')
  * @param {object} [request]
  * @param {object|null} [request.client] - What watchClient(req) returns (utils/client-gone.js);
  *   a request without one is a client that stays
+ * @param {boolean} [request.streamed] - The request has a stream: its retry is said in the log
+ *   with the stream's own words
+ * @param {() => boolean|null} [request.spoken] - Whether the response has already said something
+ *   to the client (res.headersSent). A first attempt that died after that is not the retry's:
+ *   what a stream delivered cannot be taken back. A request without a stream has none — its
+ *   answer is not written until it is whole.
  * @returns {{run: Function, wants: Function}}
  */
-const createWholeAnswerRetry = ({ client = null } = {}) => {
+const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null } = {}) => {
     const startedAt = clock()
     const gone = () => client?.gone() === true
+    // The words of this request's two lines
+    const [begunLine, deliveredLine] = streamed ? LINES.streamed : LINES.whole
     // Said once the retry is under way: there is no third request.
     let spent = false
 
@@ -187,6 +213,9 @@ const createWholeAnswerRetry = ({ client = null } = {}) => {
         const reason = reasonFor(failure)
         if (!reason) return null
         if (gone()) return CLIENT_LEFT
+        // The stream has said something to its client: what went out is not taken back, and the
+        // failure is the handler's to answer.
+        if (spoken?.() === true) return null
         return clock() - startedAt < WHOLE_ANSWER_RETRY_BUDGET_MS ? reason : null
     }
 
@@ -197,7 +226,7 @@ const createWholeAnswerRetry = ({ client = null } = {}) => {
          * read that the request still has its retry for, and true when the client is gone: in
          * both nothing is the handler's to answer — `run` makes the request once more, or ends it
          * for the client that left. False for everything else, and then the handler answers as it
-         * always did.
+         * always did — a stream too once it has said something to its client.
          * @param {Error} error - As the read of the answer ended
          * @returns {boolean}
          */
@@ -208,8 +237,8 @@ const createWholeAnswerRetry = ({ client = null } = {}) => {
          * @param {object} handlers
          * @param {() => Promise<object>} handlers.send - One sendChatRequest, as the client made the request
          * @param {(upstream: object) => Promise<boolean|void>} handlers.answer - Reads one answer and answers the
-         *   client with it; resolves with true once the answer was delivered. Whatever else it resolves with is
-         *   a failure it answered itself.
+         *   client with it — whole, or streamed as it comes to its end; resolves with true once it was
+         *   delivered. Whatever else it resolves with is a failure it answered itself.
          * @param {(refusal: object) => Promise<void>|void} handlers.refused - Answers a request sendChatRequest refused
          * @returns {Promise<boolean>} Whether the client got its answer. What is not retried here is thrown back,
          *   or given to `refused`, for the controller to answer as it always did.
@@ -240,7 +269,7 @@ const createWholeAnswerRetry = ({ client = null } = {}) => {
                     try {
                         const delivered = await answer(upstream)
                         if (reason && delivered === true) {
-                            logger.info(`非流式整体重试成功 (原因: ${reason})`, 'REQUEST')
+                            logger.info(`${deliveredLine} (原因: ${reason})`, 'REQUEST')
                         }
                         return delivered === true
                     } catch (error) {
@@ -263,7 +292,7 @@ const createWholeAnswerRetry = ({ client = null } = {}) => {
                 }
                 reason = verdict
                 spent = true
-                logger.warn(`非流式整体重试 (原因: ${reason})`, 'REQUEST')
+                logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
             }
         }
     }

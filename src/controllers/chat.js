@@ -421,6 +421,10 @@ const handleOpenAIAgentStream = async (
     } catch (error) {
         // The client went away and the upstream was closed for it: nothing failed.
         if (isClientGone(error)) return
+        // Since Qwen2API-6qx (2026-11-29): a stream that died before its first byte reached the client is the
+        // request's whole retry to make, and making it is the caller's (utils/whole-answer-retry.js) — as in the
+        // handler of a whole answer below. Asked of the retry first: wants() is false once anything was written.
+        if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
             noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount)
@@ -521,6 +525,8 @@ const handleOpenAIAgentStream = async (
     res.write('data: [DONE]\n\n')
     if (typeof res.flush === 'function') res.flush()
     res.end()
+    // The stream was delivered to its end (utils/whole-answer-retry.js).
+    return true
 }
 
 const handleOpenAIAgentNonStream = async (
@@ -904,10 +910,19 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
 
         res.write(`data: [DONE]\n\n`)
         res.end()
+        // The stream was delivered to its end. It is what the whole retry goes by to tell its second
+        // request's answer from a failure this answered on the way (utils/whole-answer-retry.js).
+        return true
     } catch (error) {
         // The client went away and the upstream was closed for it: nothing failed,
         // and there is nobody to answer with an error.
         if (isClientGone(error)) return
+        // Since Qwen2API-6qx (2026-11-29): a stream that died before its first byte reached the client is the
+        // request's whole retry to make, and making it is the caller's (utils/whole-answer-retry.js): it sends
+        // the request again and calls this again on the new answer. Asked of the retry first — wants() is false
+        // once anything was written — so a break it takes is no failure to log. Every other failure, and every
+        // break after the stream began, is answered below, as before.
+        if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('聊天处理错误', 'CHAT', '', error)
         // Cuota agotada -> 429 `insufficient_quota`; adjunto caido o chat challenge -> 503
         // `upstream_unavailable` (529 es de Anthropic); cualquier otro fallo conserva su
@@ -1233,10 +1248,15 @@ const handleChatCompletion = async (req, res) => {
     // upstream with it, on the signal of req and its socket (utils/client-gone.js).
     const client = watchClient(req)
     // Since Qwen2API-jk9 (2026-11-27): a request without a stream whose first attempt dies before a byte of
-    // its answer reached the client is made once more, whole (utils/whole-answer-retry.js). Its budget is counted
-    // from here — the handler's start, ahead of the first chats/new — so it is made now; a request with a stream
-    // leaves it unused, as what a stream delivered cannot be taken back.
-    const wholeAnswer = createWholeAnswerRetry({ client })
+    // its answer reached the client is made once more, whole (utils/whole-answer-retry.js). Since Qwen2API-6qx
+    // (2026-11-29) a request with a stream gets the same retry while none of it has reached the client —
+    // `spoken` says whether anything has. Its budget is counted from here — the handler's start, ahead of its
+    // first chats/new — so it is made now.
+    const wholeAnswer = createWholeAnswerRetry({
+        client,
+        streamed: !!stream,
+        spoken: stream ? () => res.headersSent === true : null
+    })
     // Whether the attempt being answered warned the client of a context it had to cut
     // (utils/request.js#contextCompacted): the warning is set as the attempt is answered, and taken back
     // when a second request is made for the client — the attempt before it died with nothing answered.
@@ -1290,80 +1310,84 @@ const handleChatCompletion = async (req, res) => {
             response_data.failure || unclassifiedFailure(502),
             response_data.message || 'Upstream did not produce a usable response'
         ))
-        if (!stream) {
-            // One answer of this request read whole and handed to the client; true once it was. Anything else
-            // this resolves with is a failure it answered itself — an answer that ended early, a turn the gate
-            // refused —, which is no delivery.
-            const answerWithoutStream = async (response_data) => {
-                // Aviso al cliente cuando el contexto se recortó en silencio. El fallback por fallo
-                // del adjunto deja pasar un 200 con una fracción del contexto original: sin esta
-                // cabecera el cliente cree que el modelo lo vio todo. Convención existente:
-                // anthropic.compatibility.js#X-Qwen2API-Anthropic-Warnings.
-                if (response_data.contextCompacted) {
-                    res.set('X-Qwen2API-Context-Compacted', String(response_data.contextSerializedBytes || 0))
-                    compactedWarning = true
-                }
-                setResponseHeaders(res, false)
-                return (await handleNonStreamResponse(res, response_data.response, enable_thinking, enable_web_search, model, req.body, {
-                    has_tools: req.has_tools,
-                    tool_choice: req.tool_choice,
-                    allowed_tool_names: req.allowed_tool_names,
-                    // Puertas de schema del parser (reparacion de comillas / aceptacion tras
-                    // prosa). Sin esto ambas fallan cerradas en el runtime de Agent.
-                    tool_schemas: req.tool_schemas,
-                    // Semilla del ledger de deduplicacion (chat-middleware.js). Informa, no suprime.
-                    tool_history_calls: req.tool_history_calls,
-                    currentAccount: response_data.currentAccount,
-                    upstreamOptions,
-                    client,
-                    upstream_request_body: response_data.requestBody,
-                    upstream_context: {
-                        chatId: response_data.chatId,
-                        parentId: response_data.parentId
-                    },
-                    // Since Qwen2API-jk9 (2026-11-27): asked of a read that ended in an error, before the
-                    // failure is answered — the request's whole retry to make, or not.
-                    wholeAnswerRetry: wholeAnswer
-                })) === true
+        // One answer of this request read whole and handed to the client; true once it was. Anything else
+        // this resolves with is a failure it answered itself — an answer that ended early, a turn the gate
+        // refused —, which is no delivery.
+        const answerWithoutStream = async (response_data) => {
+            // Aviso al cliente cuando el contexto se recortó en silencio. El fallback por fallo
+            // del adjunto deja pasar un 200 con una fracción del contexto original: sin esta
+            // cabecera el cliente cree que el modelo lo vio todo. Convención existente:
+            // anthropic.compatibility.js#X-Qwen2API-Anthropic-Warnings.
+            if (response_data.contextCompacted) {
+                res.set('X-Qwen2API-Context-Compacted', String(response_data.contextSerializedBytes || 0))
+                compactedWarning = true
             }
-            // Since Qwen2API-jk9 (2026-11-27): the first attempt, and — when it dies in a way the whole retry is
-            // for — the request made once more, answered by this same handler on the new answer. A request
-            // without a stream is over when this returns: delivered, or answered with the failure of its
-            // second attempt, or gone with its client.
-            await wholeAnswer.run({ send, refused: refuse, answer: answerWithoutStream })
-            return
+            setResponseHeaders(res, false)
+            return (await handleNonStreamResponse(res, response_data.response, enable_thinking, enable_web_search, model, req.body, {
+                has_tools: req.has_tools,
+                tool_choice: req.tool_choice,
+                allowed_tool_names: req.allowed_tool_names,
+                // Puertas de schema del parser (reparacion de comillas / aceptacion tras
+                // prosa). Sin esto ambas fallan cerradas en el runtime de Agent.
+                tool_schemas: req.tool_schemas,
+                // Semilla del ledger de deduplicacion (chat-middleware.js). Informa, no suprime.
+                tool_history_calls: req.tool_history_calls,
+                currentAccount: response_data.currentAccount,
+                upstreamOptions,
+                client,
+                upstream_request_body: response_data.requestBody,
+                upstream_context: {
+                    chatId: response_data.chatId,
+                    parentId: response_data.parentId
+                },
+                // Since Qwen2API-jk9 (2026-11-27): asked of a read that ended in an error, before the
+                // failure is answered — the request's whole retry to make, or not.
+                wholeAnswerRetry: wholeAnswer
+            })) === true
         }
-        // From here on the request has a stream, and what a stream delivered cannot be taken back: one request.
-        const response_data = await send()
-        if (!response_data.status || !response_data.response) return refuse(response_data)
-
-        // Aviso al cliente cuando el contexto se recortó en silencio. El fallback por fallo
-        // del adjunto deja pasar un 200 con una fracción del contexto original: sin esta
-        // cabecera el cliente cree que el modelo lo vio todo. Convención existente:
-        // anthropic.compatibility.js#X-Qwen2API-Anthropic-Warnings.
-        if (response_data.contextCompacted) {
-            res.set('X-Qwen2API-Context-Compacted', String(response_data.contextSerializedBytes || 0))
-        }
-
-        setResponseHeaders(res, true)
-        await handleStreamResponse(res, response_data.response, enable_thinking, enable_web_search, req.body, {
-            has_tools: req.has_tools,
-            tool_choice: req.tool_choice,
-            allowed_tool_names: req.allowed_tool_names,
-            // Puertas de schema del parser (reparacion de comillas / aceptacion tras
-            // prosa). Sin esto ambas fallan cerradas en el runtime de Agent.
-            tool_schemas: req.tool_schemas,
-            // Semilla del ledger de deduplicacion (chat-middleware.js). Informa, no suprime.
-            tool_history_calls: req.tool_history_calls,
-            currentAccount: response_data.currentAccount,
-            upstreamOptions,
-            client,
-            upstream_request_body: response_data.requestBody,
-            upstream_context: {
-                chatId: response_data.chatId,
-                parentId: response_data.parentId
+        // One answer of this request streamed to the client as it comes; true once it was delivered to its
+        // end. Anything else this resolves with is a failure it answered itself. Since Qwen2API-6qx
+        // (2026-11-29): a stream that died before its first byte reached the client is let out to the
+        // request's whole retry — handleStreamResponse asks the retry before it answers the failure itself.
+        const answerWithStream = async (response_data) => {
+            // Aviso al cliente cuando el contexto se recortó en silencio. El fallback por fallo
+            // del adjunto deja pasar un 200 con una fracción del contexto original: sin esta
+            // cabecera el cliente cree que el modelo lo vio todo. Convención existente:
+            // anthropic.compatibility.js#X-Qwen2API-Anthropic-Warnings.
+            if (response_data.contextCompacted) {
+                res.set('X-Qwen2API-Context-Compacted', String(response_data.contextSerializedBytes || 0))
+                compactedWarning = true
             }
-        })
+
+            setResponseHeaders(res, true)
+            return (await handleStreamResponse(res, response_data.response, enable_thinking, enable_web_search, req.body, {
+                has_tools: req.has_tools,
+                tool_choice: req.tool_choice,
+                allowed_tool_names: req.allowed_tool_names,
+                // Puertas de schema del parser (reparacion de comillas / aceptacion tras
+                // prosa). Sin esto ambas fallan cerradas en el runtime de Agent.
+                tool_schemas: req.tool_schemas,
+                // Semilla del ledger de deduplicacion (chat-middleware.js). Informa, no suprime.
+                tool_history_calls: req.tool_history_calls,
+                currentAccount: response_data.currentAccount,
+                upstreamOptions,
+                client,
+                upstream_request_body: response_data.requestBody,
+                upstream_context: {
+                    chatId: response_data.chatId,
+                    parentId: response_data.parentId
+                },
+                // Since Qwen2API-6qx (2026-11-29): asked of a stream that died before its first byte reached the
+                // client, before the failure is answered — the request's whole retry to make, or not.
+                wholeAnswerRetry: wholeAnswer
+            })) === true
+        }
+        // Since Qwen2API-jk9 (2026-11-27): the first attempt, and — when it dies in a way the whole retry is
+        // for — the request made once more, answered by this same handler on the new answer. The request is over
+        // when this returns: delivered, or answered with the failure of its second attempt, or gone with its
+        // client. With a stream (Qwen2API-6qx) the retry takes only a first attempt that died before a byte of
+        // it reached the client.
+        await wholeAnswer.run({ send, refused: refuse, answer: stream ? answerWithStream : answerWithoutStream })
 
     } catch (error) {
         // The client went away and its request was ended for it (the chat's creation, the

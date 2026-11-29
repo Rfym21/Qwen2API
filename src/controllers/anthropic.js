@@ -1255,7 +1255,8 @@ const logEgressInterruption = (kind, error, account, { emittedBlocks, action }) 
  * @param {string|Object} ctx.toolChoice - 内部 tool_choice
  * @param {Object} ctx.requestBody - 内部请求体（用于重试）
  * @param {object} [ctx.client] - 该请求客户端的离开信号（utils/client-gone.js#watchClient）
- * @returns {Promise<void>} 完成 Promise
+ * @returns {Promise<boolean>} 答案的流交付到结尾时为 true；处理器自己回答了失败时非 true
+ *   （utils/whole-answer-retry.js 以此区分「交付」与「答了失败」）
  */
 const handleAnthropicStream = async (res, ctx, upstream) => {
   const {
@@ -2097,6 +2098,9 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   });
   writeAnthropicEvent(res, 'message_stop', { type: 'message_stop' });
   res.end();
+  // The stream was delivered to its end. It is what the whole retry goes by to tell its second
+  // request's answer from a failure this answered on the way (utils/whole-answer-retry.js).
+  return true;
 };
 
 /**
@@ -2727,10 +2731,15 @@ const handleAnthropicMessages = async (req, res) => {
   // upstream, por la senal de req y de su socket (utils/client-gone.js).
   const client = watchClient(req);
   // Since Qwen2API-jk9 (2026-11-27): a request without a stream whose first attempt dies before a byte of
-  // its answer reached the client is made once more, whole (utils/whole-answer-retry.js). Its budget is counted
-  // from here — the handler's start, ahead of the first chats/new — so it is made now; a request with a stream
-  // leaves it unused, as what a stream delivered cannot be taken back.
-  const wholeAnswer = createWholeAnswerRetry({ client });
+  // its answer reached the client is made once more, whole (utils/whole-answer-retry.js). Since Qwen2API-6qx
+  // (2026-11-29) a request with a stream gets the same retry while none of it has reached the client —
+  // `spoken` says whether anything has. Its budget is counted from here — the handler's start, ahead of its
+  // first chats/new — so it is made now.
+  const wholeAnswer = createWholeAnswerRetry({
+    client,
+    streamed: !!req.body?.stream,
+    spoken: req.body?.stream ? () => res.headersSent === true : null
+  });
   // Whether the attempt being answered warned the client of a context it had to cut
   // (utils/request.js#contextCompacted): the warning is set as the attempt is answered, and taken back
   // when a second request is made for the client — the attempt before it died with nothing answered.
@@ -2823,23 +2832,19 @@ const handleAnthropicMessages = async (req, res) => {
         client
       };
 
-      // Read whole: true once the answer was delivered. Anything else this resolves with is a failure the
-      // handler answered itself, which is no delivery.
-      return req.body?.stream
+      // Read whole, or streamed to its end (Qwen2API-6qx): true once the answer was delivered. Anything else
+      // this resolves with is a failure the handler answered itself, which is no delivery.
+      return (req.body?.stream
         ? handleAnthropicStream(res, ctx, answer.response)
-        : handleAnthropicNonStream(res, ctx, answer.response).then(delivered => delivered === true);
+        : handleAnthropicNonStream(res, ctx, answer.response)
+      ).then(delivered => delivered === true);
     };
 
-    if (req.body?.stream) {
-      const answer = received(await send());
-      if (!answer.status || !answer.response) return refuse(answer);
-      await deliver(answer);
-      return;
-    }
     // Since Qwen2API-jk9 (2026-11-27): the first attempt, and — when it dies in a way the whole retry is
-    // for — the request made once more, answered by the same handler on the new answer. A request without a
-    // stream is over when this returns: delivered, or answered with the failure of its second attempt, or
-    // gone with its client.
+    // for — the request made once more, answered by the same handler on the new answer. The request is over
+    // when this returns: delivered, or answered with the failure of its second attempt, or gone with its
+    // client. With a stream (Qwen2API-6qx) the retry takes only a first attempt that died before a byte of it
+    // reached the client.
     await wholeAnswer.run({ send, refused: refuse, answer: deliver });
   } catch (error) {
     // The client went away and the upstream was closed for it: nothing failed,

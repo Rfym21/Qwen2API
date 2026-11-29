@@ -4176,6 +4176,33 @@ const retried = reason => [
     `warn REQUEST 非流式整体重试 (原因: ${reason})`,
     `info REQUEST 非流式整体重试成功 (原因: ${reason})`
 ]
+// Since Qwen2API-6qx (2026-11-29): a stream too is made once more while nothing of it has reached the client.
+const retriedStream = reason => [
+    `warn REQUEST 流式整体重试 (原因: ${reason})`,
+    `info REQUEST 流式整体重试成功 (原因: ${reason})`
+]
+// A relay that dies before its first frame: qwen.ai's head, and the error event right after it.
+const dying = code => {
+    const stream = relay()
+    stream.head()
+    stream.fail(code)
+    return stream
+}
+// How many times `part` is in `text`.
+const times = (text, part) => text.split(part).length - 1
+// The deaths of a first attempt with a stream that get the whole retry. A relay that died before its first
+// frame is the transport's own retry (request.js): the request module asks the call again. One that broke
+// after a frame is the client's to keep, and a refusal of chats/new by any other word is no retry, as ever.
+const WHOLE_RETRY = () => ['chats_new_timeout', 'upstream_5xx']
+// A relay that dies after a frame of nothing but a thought: on a request that shows no thinking,
+// nothing of it is written to the client.
+const thoughtThenBreak = code => {
+    const stream = relay()
+    stream.head()
+    stream.chunk(frame({ phase: 'think', content: 'hm' }))
+    stream.fail(code)
+    return stream
+}
 
 // What the whole retry said while `fn` ran, as the logger was asked to print it. The file's
 // before-hook has logger.warn; logger.info is taken over for the call only.
@@ -4192,7 +4219,7 @@ async function withRetryLines(fn) {
         Object.assign(logger, taken)
     }
     return said
-        .filter(([, message]) => String(message).startsWith('非流式整体重试'))
+        .filter(([, message]) => /整体重试/.test(String(message)))
         .map(([level, message, tag]) => `${level} ${tag} ${message}`)
 }
 
@@ -4388,35 +4415,112 @@ for (const surface of SURFACES) {
         assert.deepEqual(pauses, [], 'a chats/new that did not time out is not waited for')
     })
 
-    test(`Qwen2API-jk9: ${surface.name}: with a stream nothing is asked again — the first attempt's failure is the client's, as before`, { timeout: 15000 }, async () => {
-        const pauses = []
-        for (const [kind, first] of Object.entries(FIRST)) {
+    // Since Qwen2API-6qx (2026-11-29): a request with a stream is made once more too while nothing of it has
+    // reached the client — the same deaths, the same one retry — and never after its first byte.
+    for (const kind of WHOLE_RETRY()) {
+        test(`Qwen2API-6qx: ${surface.name}, with a stream: a first attempt that died of ${kind} before a byte reached the client is made once more, whole — and the client gets the second answer, one clean stream`, { timeout: 15000 }, async () => {
+            const pauses = []
             const account = afresh({ pause: async ms => { pauses.push(ms) } })
-            // With a stream the answer reaches the client as it comes, so the relay is let break only
-            // once its first frame did: a stream of /v1/messages that breaks before a single block
-            // was delivered is failed over to another request of its own (anthropic.js#handleAnthropicStream) —
-            // the stream's retry, not this one.
-            const dying = kind === 'upstream_broke' ? begun() : null
-            twoAttempts(kind === 'upstream_broke' ? attempt(ACCEPTED, dying) : first, attempt(ACCEPTED, whole()))
+            twoAttempts(FIRST[kind], attempt(ACCEPTED, whole()))
 
-            const { res, lines } = await through(surface, account, true, undefined, async (asking, streamed) => {
-                if (!dying) return asking
-                await within((async () => {
-                    while (!streamed.output.includes('cut ')) await new Promise(resolve => setTimeout(resolve, 5))
-                })(), 5000, `the first frame of ${kind} reaching the client`)
-                dying.fail('egress_failed')
-                return within(asking, 5000, `${kind}: the streamed request ending`)
-            })
+            const { res, lines } = await through(surface, account, true)
 
-            assert.deepEqual(lines, [], `${kind}; ${seen()}`)
-            assert.equal(chatsNew().length, 1, `${kind}: the request is not made again`)
-            assert.equal(completionsCalls().length, kind === 'chats_new_timeout' ? 0 : 1, kind)
-            // What reached the client is the first attempt's: its head, its status, its error — never the second answer.
-            assert.doesNotMatch(res.output, /pong/, `${kind}; ${seen()}`)
-            assert.doesNotMatch(JSON.stringify(res.body) || '', /pong/, `${kind}; ${seen()}`)
-        }
-        assert.deepEqual(pauses, [], 'a request with a stream is never asked again')
+            assert.equal(res.statusCode, 200, `${kind}: ${seen()}`)
+            // The second answer, and not a byte of the first: no error frame, and one stream ended.
+            assert.equal(times(res.output, 'pong'), 1, `${kind}; ${seen()}`)
+            assert.equal(times(res.output, 'cut '), 0, `${kind}: nothing of the first attempt; ${seen()}`)
+            assert.doesNotMatch(res.output, /"error"/, `${kind}; ${seen()}`)
+            assert.equal(res.writableEnded, true, `${kind}: the stream was ended; ${seen()}`)
+            assert.deepEqual(lines, retriedStream(FIRST[kind].reason), kind)
+            // A retry is a whole request: a new chats/new and a new completions call — one each, and no more.
+            assert.equal(chatsNew().length, 2, kind)
+            assert.equal(completionsCalls().length, kind === 'chats_new_timeout' ? 1 : 2, kind)
+            // The pause before a retried chats/new is the same with a stream; nothing else is waited for.
+            assert.deepEqual(pauses, kind === 'chats_new_timeout' ? [2000] : [], kind)
+        })
+    }
+
+    test(`Qwen2API-6qx: ${surface.name}, with a stream: a stream that broke after it began is not asked again — the client gets what it got, and the error, as before`, { timeout: 15000 }, async () => {
+        const pauses = []
+        const account = afresh({ pause: async ms => { pauses.push(ms) } })
+        const begunStream = begun()
+        twoAttempts(attempt(ACCEPTED, begunStream), attempt(ACCEPTED, whole()))
+
+        const { res, lines } = await through(surface, account, true, undefined, async (asking, streamed) => {
+            await within((async () => {
+                while (!streamed.output.includes('cut ')) await new Promise(resolve => setTimeout(resolve, 5))
+            })(), 5000, 'the first frame of the answer reaching the client')
+            begunStream.fail('egress_failed')
+            return within(asking, 5000, 'the streamed request ending')
+        })
+
+        assert.deepEqual(lines, [], `${seen()}: a stream that began is not the retry's`)
+        assert.equal(chatsNew().length, 1, `${seen()}: the request is not made again`)
+        assert.equal(completionsCalls().length, 1)
+        assert.equal(times(res.output, 'cut '), 1, `the first attempt's frame is the client's; ${seen()}`)
+        assert.equal(times(res.output, 'pong'), 0, `never the second answer; ${seen()}`)
+        assert.deepEqual(pauses, [])
     })
+
+    test(`Qwen2API-6qx: ${surface.name}, with a stream: one retry per request — a retry that dies too is answered as that failure always was, with one line said and no success`, { timeout: 15000 }, async () => {
+        for (const kind of WHOLE_RETRY()) {
+            const account = afresh({ pause: async () => {} })
+            // The retry dies the same death, before its first byte as well.
+            const dies = kind === 'upstream_broke' ? dying('egress_failed')
+                : kind === 'upstream_5xx' ? headRefused(502) : null
+            twoAttempts(FIRST[kind], attempt(kind === 'chats_new_timeout' ? chatsNewTimedOut : ACCEPTED, dies))
+
+            const { res, lines } = await through(surface, account, true)
+
+            assert.deepEqual(lines, [`warn REQUEST 流式整体重试 (原因: ${FIRST[kind].reason})`], `${kind}: begun, and never delivered; ${seen()}`)
+            assert.deepEqual(theError(res), NOT_RETRIED[surface.name][kind], `${kind}; ${seen()}`)
+            assert.equal(chatsNew().length, 2, `${kind}: a second request, and no third`)
+            assert.equal(completionsCalls().length, kind === 'chats_new_timeout' ? 0 : 2, kind)
+        }
+    })
+
+    test(`Qwen2API-6qx: ${surface.name}, with a stream: a request six minutes old is not asked again either — the failure is the client's, as before, and the retry says nothing`, { timeout: 15000 }, async () => {
+        for (const kind of WHOLE_RETRY()) {
+            let now = 1_700_000_000_000
+            const account = afresh({ now: () => now, pause: async () => {} })
+            twoAttempts(FIRST[kind], attempt(ACCEPTED, whole()), () => { now += 6 * 60 * 1000 })
+
+            const { res, lines } = await through(surface, account, true)
+
+            assert.deepEqual(lines, [], kind)
+            assert.deepEqual(theError(res), NOT_RETRIED[surface.name][kind], `${kind}; ${seen()}`)
+            assert.equal(chatsNew().length, 1, `${kind}: the request is not made again`)
+        }
+    })
+
+    test(`Qwen2API-6qx: ${surface.name}, with a stream: a relay that dies before its first frame is the transport's own retry — the request module asks the call again, and the whole retry is neither begun nor spoken of`, { timeout: 15000 }, async () => {
+        for (const code of ['egress_failed', 'relay_silent', 'page_fault']) {
+            const account = afresh({ pause: async () => {} })
+            twoAttempts(attempt(ACCEPTED, () => dying(code)), attempt(ACCEPTED, whole()))
+
+            const { res, lines } = await through(surface, account, true)
+
+            assert.equal(times(res.output, 'pong'), 1, `${code}: the answer of the call the transport asked again; ${seen()}`)
+            assert.deepEqual(lines, [], `${code}: the transport's retry is not this one; ${seen()}`)
+            assert.equal(chatsNew().length, 1, `${code}: the same chat; ${seen()}`)
+            assert.equal(completionsCalls().length, 2, `${code}: the completions call, asked once more by the transport`)
+        }
+    })
+
+    if (surface.name === '/v1/chat/completions') {
+        test('Qwen2API-6qx: /v1/chat/completions, with a stream: a relay that broke after a frame the client was not told of — a thought, on a request that shows none — is made once more, whole', { timeout: 15000 }, async () => {
+            const account = afresh({ pause: async () => {} })
+            twoAttempts(attempt(ACCEPTED, () => thoughtThenBreak('egress_failed')), attempt(ACCEPTED, whole()))
+
+            const { res, lines } = await through(surface, account, true)
+
+            assert.equal(times(res.output, 'pong'), 1, seen())
+            assert.equal(times(res.output, 'hm'), 0, `${seen()}: nothing of the first attempt reached the client`)
+            assert.deepEqual(lines, retriedStream('upstream_broke, egress_failed'), seen())
+            assert.equal(chatsNew().length, 2, seen())
+            assert.equal(completionsCalls().length, 2)
+        })
+    }
 
     test(`Qwen2API-jk9: ${surface.name}: one retry per request — a retry that dies too is answered as that failure always was, with one line said and no success`, { timeout: 15000 }, async () => {
         for (const [kind, first] of Object.entries(FIRST)) {
@@ -4654,6 +4758,24 @@ for (const [surface, withTools] of [[SURFACES[0], WITH_TOOLS], [SURFACES[1], WIT
         }
         assert.deepEqual(pauses, [], "no pause is sat out on the handler's own round")
     })
+
+    test(`Qwen2API-6qx: ${surface.name} with tools, with a stream: a first attempt that died before a byte reached the client is made once more too, and the second turn is what the client gets`, { timeout: 15000 }, async () => {
+        // On /v1/chat/completions a turn that broke under its reader after a frame the client was not told of is
+        // let out by the agent handler too; on /v1/messages such a break is the handler's own failover to mend.
+        for (const kind of [...WHOLE_RETRY(), ...(surface.name === '/v1/chat/completions' ? ['upstream_broke'] : [])]) {
+            const account = afresh({ pause: async () => {} })
+            const first = kind === 'upstream_broke' ? attempt(ACCEPTED, () => thoughtThenBreak('egress_failed')) : FIRST[kind]
+            twoAttempts(first, attempt(ACCEPTED, turn()))
+
+            const { res, lines } = await through(surface, account, true, withTools)
+
+            assert.equal(times(res.output, 'pong'), 1, `${kind}: the second turn, and not a byte of the first; ${seen()}`)
+            assert.equal(times(res.output, 'cut '), 0, `${kind}: nothing of the first attempt; ${seen()}`)
+            assert.equal(res.writableEnded, true, `${kind}: the stream was ended; ${seen()}`)
+            assert.deepEqual(lines, retriedStream(FIRST[kind].reason), `${kind}; ${seen()}`)
+            assert.equal(chatsNew().length, 2, `${kind}: a second request, and no third`)
+        }
+    })
 }
 
 test('Qwen2API-jk9: a compensating answer that broke under its reader is the request\'s retry to make — not a 502 of empty output, and not a failure to log either', { timeout: 15000 }, async () => {
@@ -4785,6 +4907,42 @@ test('Qwen2API-jk9: the warning of a context that was cut is the delivered attem
                 // The attachment that went up: the retry's, where the page gave its token.
                 assert.equal(puts.length, uploaded, `${surface.name}, ${named}`)
             }
+        }
+    } finally {
+        config.agentContextFileThresholdBytes = threshold
+    }
+})
+
+test('Qwen2API-6qx: with a stream the warning of a context that was cut is the delivered attempt\'s too — through the request module, on a retried request', { timeout: 20000 }, async () => {
+    const HEADER = 'X-Qwen2API-Context-Compacted'
+    const LONG = { messages: [{ role: 'user', content: 'x'.repeat(4096) }] }
+    const chatsMade = () => worker.calls.filter(call => call.route === '/egress' && new URL(call.body.url).pathname === '/api/v2/chats/new').length
+    const threshold = config.agentContextFileThresholdBytes
+    config.agentContextFileThresholdBytes = 2048
+    try {
+        // The first attempt cuts its context and dies after a frame the client was not told of. The warning
+        // is the delivered attempt's own — taken back before the retry where that one's context went up whole.
+        for (const [named, refusedTokens, warned] of [
+            ['the first attempt cut its context, the retry\'s went up whole', 1, false],
+            ['both attempts cut their context', Infinity, true]
+        ]) {
+            const account = afresh({ pause: async () => {} })
+            upload.resetParseBreaker()
+            upload.resetParseRateLimiter()
+            let tokens = 0
+            qwenFilesBehindThePage(() => (tokens++ < refusedTokens ? stsRefused() : json({ success: true, data: STS })), PARSE_OK, parsed(STS.file_id))
+            pageAndChats([ACCEPTED(), ACCEPTED()], [thoughtThenBreak('egress_failed'), whole()], worker.script.egress)
+
+            const { res, lines } = await withOssPut(putRecording([]), () => through(SURFACES[0], account, true, { body: LONG }))
+
+            assert.equal(times(res.output, 'pong'), 1, `${named}: ${seen()}`)
+            if (warned) {
+                assert.ok(Number(res.headers[HEADER]) >= 2048, `${named}: ${seen()}`)
+            } else {
+                assert.equal(res.headers[HEADER], undefined, `${named}: ${seen()}`)
+            }
+            assert.deepEqual(lines, retriedStream('upstream_broke, egress_failed'), `${named}; ${seen()}`)
+            assert.equal(chatsMade(), 2, `${named}; ${seen()}`)
         }
     } finally {
         config.agentContextFileThresholdBytes = threshold

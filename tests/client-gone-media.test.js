@@ -892,7 +892,7 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
     const said = []
     for (const level of ['warn', 'info']) context.mock.method(logger, level, (...args) => said.push([level, ...args]))
     return () => said
-      .filter(([, message]) => String(message).startsWith('非流式整体重试'))
+      .filter(([, message]) => /整体重试/.test(String(message)))
       .map(([level, message, tag]) => `${level} ${tag} ${message}`)
   }
   // sendChatRequest answering from `answers`, one function per call, and a record of what it was asked.
@@ -925,6 +925,8 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
   }
   const BEGAN = reason => [`warn REQUEST 非流式整体重试 (原因: ${reason})`]
   const DELIVERED = reason => [...BEGAN(reason), `info REQUEST 非流式整体重试成功 (原因: ${reason})`]
+  // The same of a stream asked for once more while nothing of it had reached its client (Qwen2API-6qx).
+  const BEGAN_STREAM = reason => [`warn REQUEST 流式整体重试 (原因: ${reason})`]
 
   for (const surface of SURFACES) {
     it(`${surface.name}: the client leaves while the retried answer is being read — that answer is closed at once; no error line, nothing answered, and no third request`, HELD, async context => {
@@ -998,6 +1000,80 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
         assert.deepEqual(lines(), [])
       })
     }
+
+    // Since Qwen2API-6qx (2026-11-29): a request with a stream is made once more while nothing of it has
+    // reached the client. A client that leaves takes that retry with it as well.
+    it(`${surface.name}: with a stream, a client gone by the time its first attempt died is not answered, and nothing is logged or said of it`, SOON, async context => {
+      const logs = recordedErrors(context)
+      const lines = retryLines(context)
+      const req = liveRequest()
+      const res = bunResponse()
+      const pauses = noPause()
+      const asked = answering([
+        () => { req.leave(); throw timedOut() },
+        () => assert.fail('the request is not asked again for a client that is gone')
+      ])
+
+      await within(surface.ask(req, res, { body: { ...REQUEST, stream: true } }), BEFORE.soon, 'the request ending')
+
+      assert.equal(asked.length, 1)
+      assert.deepEqual(pauses, [], 'no pause is sat out for a client that is gone')
+      nothingAnswered(res, logs)
+      assert.deepEqual(lines(), [])
+    })
+
+    it(`${surface.name}: with a stream, the client leaves in the pause after a chats/new that timed out — the request is not asked again, and nothing is said of a retry`, SOON, async context => {
+      const logs = recordedErrors(context)
+      const lines = retryLines(context)
+      const req = liveRequest()
+      const res = bunResponse()
+      let paused
+      const inPause = new Promise(resolve => { paused = resolve })
+      wholeAnswerRetry.setWholeAnswerRetryForTests({ pause: () => { paused(); return new Promise(() => {}) } })
+      const asked = answering([() => { throw timedOut() }, () => assert.fail('the request is not asked again for a client that is gone')])
+
+      const handling = surface.ask(req, res, { body: { ...REQUEST, stream: true } })
+      await within(inPause, BEFORE.soon, 'the pause before the retry')
+      req.leave()
+      await within(handling, BEFORE.soon, 'the request ending')
+
+      assert.equal(asked.length, 1, 'the request was not asked again')
+      nothingAnswered(res, logs)
+      assert.deepEqual(lines(), [], 'a retry that never began is not spoken of')
+    })
+
+    it(`${surface.name}: with a stream, the client leaves while the retried answer is being read — that answer is closed at once; no error frame, nothing answered, and no third request`, HELD, async context => {
+      const logs = recordedErrors(context)
+      const lines = retryLines(context)
+      const req = liveRequest()
+      const res = bunResponse()
+      // Nothing of the retried answer comes before the test lets it: a frame that reached the client would be his to keep.
+      const retry = held([])
+      // The first attempt is refused on the head of completions: a relay that broke under its reader before a block
+      // would be /v1/messages' handler's own failover to mend.
+      const asked = answering([
+        () => ({ status: false, response: null, failure: { rateLimited: false, overloaded: false, status: 502, retryAfter: null }, upstreamStatus: 502 }),
+        () => ({ ...WHOLE(), response: retry.stream })
+      ])
+
+      const handling = surface.ask(req, res, { body: { ...REQUEST, stream: true } })
+      try {
+        await afterHead(retry, handling)
+        assert.deepEqual(lines(), BEGAN_STREAM('upstream_5xx, 502'), 'the retry was begun')
+        assert.equal(retry.stream.destroyed, false, 'the retried answer is read while the client is there')
+        req.leave()
+        await within(handling, BEFORE.held, 'the request ending')
+      } finally {
+        // An assertion that failed above must end as itself: with the client gone the request ends at once.
+        req.leave()
+        await endHeld(retry, handling)
+      }
+
+      assert.equal(retry.stream.destroyed, true, 'the retried answer was closed')
+      assert.equal(asked.length, 2, 'a second request, and no third')
+      nothingAnswered(res, logs)
+      assert.deepEqual(lines(), BEGAN_STREAM('upstream_5xx, 502'), 'begun, and not delivered: there was nobody to deliver to')
+    })
 
     it(`${surface.name}: one retry per request — a retry that dies too is answered as that failure always was, and no third request is made`, SOON, async context => {
       const lines = retryLines(context)
