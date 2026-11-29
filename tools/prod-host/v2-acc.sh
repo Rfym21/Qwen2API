@@ -8,11 +8,13 @@
 # the mask takes an account address with a local part of one or two characters too; and by four
 # lines of the host original taken out (Qwen2API-9gu): in state, the count of who is next — it
 # was made and never printed, and the mode says to read the counters instead of predicting.
+# And by a proxy named otherwise (Qwen2API-z76): in state and profiles a proxy is a letter of its
+# own — accounts on one proxy share it — and its address is not printed.
 # Accounts of the application and direct calls to the signin worker, for the live checks of the
 # rollout. Everything runs inside the app container: the admin key and the worker secret are read
 # there and never printed; an account is named by its number in /api/getAllAccounts and its email
 # stays inside the container (masked in what is shown). Shaped after /root/v2-media.sh.
-#   bash /root/v2-acc.sh state            accounts: proxy, token life, the rotator's record (last use), how to tell who is next
+#   bash /root/v2-acc.sh state            accounts: proxy (a letter of its own), token life, the rotator's record (last use), how to tell who is next
 #   bash /root/v2-acc.sh health            the worker's /health
 #   bash /root/v2-acc.sh profiles          profile folders of the worker, next to the account each belongs to
 #   bash /root/v2-acc.sh egress <n>        ONE call straight to the worker for account n: POST /api/v2/chats/new
@@ -68,7 +70,15 @@ const label = a => {
   const [local, domain] = String(a.email || "").split("@")
   return "#" + " " + (local ? local.slice(0, 3) : "???") + "***@" + (domain || "?")
 }
-const proxyOf = a => { try { return a.proxy ? new URL(a.proxy).host : "no proxy" } catch { return "proxy (unparsed)" } }
+// A proxy is named by a letter of its own: its address is not printed (Qwen2API-z76).
+const proxies = new Map()
+const proxyOf = a => {
+  if (!a.proxy) return "no proxy"
+  let host
+  try { host = new URL(a.proxy).host } catch { return "proxy (unparsed)" }
+  if (!proxies.has(host)) proxies.set(host, String.fromCharCode(65 + proxies.size))
+  return "proxy " + proxies.get(host)
+}
 const workerCall = async (path, body) => {
   const t = Date.now()
   const r = await fetch(workerUrl + path, { method: "POST", headers: worker, body: JSON.stringify(body) })

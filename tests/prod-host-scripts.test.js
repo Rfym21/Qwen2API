@@ -232,5 +232,190 @@ test('the JavaScript inside every script of tools/prod-host parses', t => {
             pieces++
         }
     }
-    assert.equal(pieces, 21, 'the pieces of JavaScript the scripts carry')
+    assert.equal(pieces, 22, 'the pieces of JavaScript the scripts carry')
+})
+
+// Since Qwen2API-94h (2026-11-29): the reading modes of the live checks of wave 5, in the repository as v2-read.sh.
+// The script as it is, with docker replaced by a record of what it is asked and a fixed answer; the stack's
+// containers are named as the prod ones are. What is read is the logs and the worker's health — and nothing else.
+
+test('v2-read.sh reads and sends nothing: count and window ask docker for its list, the logs of the two containers and the worker’s health — and for no request of any kind', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-read-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const here = name => path.join(dir, name).replace(/\\/g, '/')
+    const lines = read('tools/prod-host/v2-read.sh').split('\n')
+    const anchor = 'set -u'
+    assert.equal(lines.filter(line => line === anchor).length, 1, `one line «${anchor}» in v2-read.sh`)
+    const stack = 'm04skwsg8kck8ckwkc04ssss'
+    const names = [`qwen2api-${stack}-abc123`, `signin-worker-${stack}-abc123`, `dnsproxy-${stack}-abc123`]
+    const [app, worker] = names
+    const calls = here('calls')
+    // The record is written by docker itself, one line a call; an anchor that is not in the script any more stops
+    // the test before it runs.
+    const script = here('read.sh')
+    fs.writeFileSync(script, lines.flatMap(line => line === anchor ? [line, ...[
+        'docker() {',
+        `  printf '%s\\n' "\${*//$'\\n'/ }" >> "${calls}"`,
+        '  case "$1" in',
+        `    ps) printf '%s\\n' ${names.map(name => `"${name}"`).join(' ')} ;;`,
+        "    logs) printf '%s\\n' '2026-11-29T10:00:00.000Z request POST /egress -> 200 5ms' '2026-11-29 10:00:01 [INFO] [REQUEST] 发送聊天请求' '2026-11-29 10:00:02 [WARN] [V2SESSION] ✅ v2 会话已续期 (ab@example.com, 触发原因: timer)' ;;",
+        "    exec) printf '%s\\n' 'pages 3/20, sessions 3, queue [], grace 60000' ;;",
+        '  esac',
+        '}'
+    ]] : [line]).join('\n'))
+    const run = args => spawnSync('bash', [script, ...args], { encoding: 'utf8' })
+    const asked = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []
+
+    const count = run(['count'])
+    assert.equal(count.status, 0, count.stderr)
+    assert.match(count.stdout, /app requests since its start: 1 \| usage lines: 0/)
+    assert.match(count.stdout, /quiet at \d\d:\d\d:\d\d\.\d{3}Z: no stream of the last 10 min is in flight/)
+    assert.match(count.stdout, /health: pages 3\/20, sessions 3, queue \[\], grace 60000/)
+    assert.deepEqual(asked().slice(0, 5), ['ps --format {{.Names}}', 'ps --format {{.Names}}', `logs ${app}`, `logs ${app}`, `logs --since 10m ${worker}`])
+    assert.ok(asked()[5].startsWith(`exec ${app} bun -e const r = await fetch("http://signin-worker:3100/health")`), asked()[5])
+    // No request of any kind: the words of the routes that change anything are on no line docker was asked.
+    assert.doesNotMatch(asked().join('\n'), /POST|\/egress|\/renew|\/forget|\/v1\//, 'what docker was asked')
+
+    fs.rmSync(calls)
+    const window = run(['window', '2026-11-29T10:00:00Z', '5', '7'])
+    assert.equal(window.status, 0, window.stderr)
+    assert.match(window.stdout, /=== worker log since 2026-11-29T10:00:00Z\n.*request POST \/egress -> 200 5ms/)
+    assert.match(window.stdout, /=== app log since 2026-11-29T10:00:00Z\n.*发送聊天请求/)
+    // What it prints of the logs is masked: the account comes with its local part cut.
+    assert.match(window.stdout, /ab\*\*\*@example\.com/)
+    assert.doesNotMatch(window.stdout, /ab@example/)
+    assert.deepEqual(asked(), ['ps --format {{.Names}}', 'ps --format {{.Names}}', `logs --since 2026-11-29T10:00:00Z ${worker}`, `logs --since 2026-11-29T10:00:00Z ${app}`])
+
+    // Without the time the mode says so, and a mode that is not one says so too: the logs are not read then.
+    fs.rmSync(calls)
+    assert.notEqual(run(['window']).status, 0)
+    assert.deepEqual(asked(), ['ps --format {{.Names}}', 'ps --format {{.Names}}'])
+    fs.rmSync(calls)
+    assert.equal(run(['liek']).status, 2)
+    assert.deepEqual(asked(), ['ps --format {{.Names}}', 'ps --format {{.Names}}'])
+})
+
+// Since Qwen2API-z76 (2026-11-29): the carrying of the host scripts, tools/prod-host/carry.sh. Here its ssh and scp
+// are functions: ssh runs the script it is given on this machine with /root/ made a directory of the test's, and scp
+// copies into it. The repository is a scratch one with two commits — the base the "host" was carried from, and the
+// new copy.
+
+test('carry.sh: check reads only; carry keeps the previous copies, puts the new one and a new file in place in one step, and verify sees them — a host that is not as expected stops it before anything is sent', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-carry-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const here = name => path.join(dir, name).replace(/\\/g, '/')
+    const repo = here('repo'), host = here('host'), backup = path.join(host, 'v2-backup-20261129-test')
+    const copy = path.join(repo, 'tools', 'prod-host')
+    fs.mkdirSync(copy, { recursive: true })
+    fs.mkdirSync(host)
+    const git = (...args) => {
+        const run = spawnSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.autocrlf=false', ...args], { encoding: 'utf8' })
+        assert.equal(run.status, 0, run.stderr)
+        return run.stdout.trim()
+    }
+    const put = (name, text) => fs.writeFileSync(path.join(copy, name), text)
+    // a.sh, d.sh and e.sh: carried before, changed since. b.sh: carried before, not changed.
+    put('a.sh', 'echo v1\n'); put('b.sh', 'echo other v1\n'); put('d.sh', 'echo d v1\n'); put('e.sh', 'echo e v1\n')
+    git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'base')
+    const base = git('rev-parse', 'HEAD')
+    // The host as the base commit left it — but d.sh is not what it was left as.
+    for (const name of ['a.sh', 'b.sh', 'd.sh', 'e.sh']) fs.copyFileSync(path.join(copy, name), path.join(host, name))
+    put('a.sh', 'echo v2\n'); put('c.sh', 'echo new\n'); put('d.sh', 'echo d v2\n'); put('e.sh', 'echo e v2\n')
+    git('add', '-A'); git('commit', '-q', '-m', 'new')
+    fs.writeFileSync(path.join(host, 'd.sh'), 'echo tampered\n')
+    const fake = here('fake.sh')
+    fs.writeFileSync(fake, [
+        `FAKE_ROOT=${host}`,
+        'ssh() { sed "s#/root/#$FAKE_ROOT/#g" | bash -s; }',
+        'scp() { local src dst; src=${*: -2:1}; dst=${*: -1}; dst=${dst#*:}; dst=$(printf \'%s\' "$dst" | sed "s#^/root/#$FAKE_ROOT/#"); printf \'%s\\n\' "$src" >> "${FAKE_ROOT}.scp"; cp -f "$src" "$dst" || return $?; [ "$(cat "${FAKE_ROOT}.corrupt" 2> /dev/null)" = "$(basename "$src")" ] && printf \'garbage\' >> "$dst"; return 0; }'
+    ].join('\n') + '\n')
+    const lines = read('tools/prod-host/carry.sh').split('\n')
+    // Its remote scripts begin with `set -u` too: the first line of the script itself is the anchor.
+    const anchor = 'REPO=${1:?repo dir}'
+    assert.equal(lines.filter(line => line === anchor).length, 1, `one line «${anchor}» in carry.sh`)
+    const script = here('carry.sh')
+    fs.writeFileSync(script, lines.flatMap(line => line === anchor ? [line, `source ${fake}`] : [line]).join('\n'))
+    const run = (step, ...files) => spawnSync('bash', [script, repo, step, base, 'v2-backup-20261129-test', ...files], { encoding: 'utf8', env: { ...process.env, PROD_HOST: 'fake' } })
+    const readHost = name => fs.readFileSync(path.join(host, name), 'utf8')
+    const incoming = () => fs.readdirSync(host).filter(name => name.endsWith('.incoming'))
+    const sent = () => fs.existsSync(`${host}.scp`) ? fs.readFileSync(`${host}.scp`, 'utf8').split('\n').filter(Boolean) : []
+
+    // check: the host is as expected, and is not written to — no backup yet, the old copies in place, nothing sent.
+    const check = run('check', 'a.sh', 'c.sh')
+    assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`)
+    assert.match(check.stdout, new RegExp(`ok   a\\.sh: the copy of ${base} \\([0-9a-f]{12}…\\); to be kept in `))
+    assert.match(check.stdout, /ok {3}c\.sh: not on the host — new/)
+    assert.equal(readHost('a.sh'), 'echo v1\n')
+    assert.equal(fs.existsSync(backup), false, 'check keeps nothing')
+    assert.deepEqual(sent(), [])
+
+    // carry: the previous copy is kept, the new one and the new file are in place, and nothing of the transfer stays.
+    const carry = run('carry', 'a.sh', 'c.sh')
+    assert.equal(carry.status, 0, `${carry.stdout}\n${carry.stderr}`)
+    assert.equal(readHost('a.sh'), 'echo v2\n')
+    assert.equal(readHost('c.sh'), 'echo new\n')
+    assert.equal(fs.readFileSync(path.join(backup, 'a.sh'), 'utf8'), 'echo v1\n')
+    assert.deepEqual(incoming(), [])
+    assert.match(carry.stdout, /ok {3}a\.sh: the previous copy \([0-9a-f]{12}…\) kept in /)
+    assert.match(carry.stdout, /ok {3}c\.sh: new on the host/)
+    assert.match(carry.stdout, /ok {3}a\.sh: carried {2}[0-9a-f]{12}…/)
+    assert.equal(sent().length, 2, 'two files were sent')
+
+    // verify: the sums, the modes and the empty leftover — the sums on every machine; the mode 700 only where a
+    // mode can be set: under MSYS chmod leaves a file at the mode the system gives it, and the step says NO.
+    const verify = run('verify', 'a.sh', 'c.sh')
+    assert.match(verify.stdout, /v2-backup-20261129-test — 1 files/)
+    assert.match(verify.stdout, /left of a transfer: 0/)
+    if (process.platform !== 'win32') {
+        assert.equal(verify.status, 0, `${verify.stdout}\n${verify.stderr}`)
+        assert.match(verify.stdout, /ok {3}a\.sh {2}[0-9a-f]{12}… {2}mode 700/)
+        assert.match(verify.stdout, /ok {3}c\.sh {2}[0-9a-f]{12}… {2}mode 700/)
+    }
+
+    // What came is checked by its sum before anything is kept or moved: a file that came other than it was sent
+    // stops the carry — the host's file stays, nothing is kept of it, and nothing of the transfer stays behind.
+    fs.writeFileSync(`${host}.corrupt`, 'e.sh')
+    const corrupt = run('carry', 'e.sh')
+    fs.rmSync(`${host}.corrupt`)
+    assert.equal(corrupt.status, 4, corrupt.stdout)
+    assert.match(corrupt.stdout, /NO {3}e\.sh: what came is not what was sent \([0-9a-f]{12}…\)/)
+    assert.equal(readHost('e.sh'), 'echo e v1\n')
+    assert.equal(fs.existsSync(path.join(backup, 'e.sh')), false, 'nothing is kept of a file that was not carried')
+    assert.deepEqual(incoming(), [])
+    assert.equal(sent().length, 3, 'one more file was sent')
+
+    // A file the host has as neither the base copy nor the new one: carry stops before anything is sent.
+    const stop = run('carry', 'd.sh')
+    assert.equal(stop.status, 3, stop.stdout)
+    assert.match(stop.stdout, /STOP d\.sh: on the host it is neither the copy of [0-9a-f]+ nor the new one/)
+    assert.equal(readHost('d.sh'), 'echo tampered\n')
+    assert.equal(sent().length, 3, 'nothing more was sent')
+    assert.deepEqual(incoming(), [])
+
+    // A copy that is what the base has is not carried: nothing to carry, and the host is not asked.
+    const same = run('check', 'b.sh')
+    assert.equal(same.status, 1, same.stdout)
+    assert.match(same.stdout, /b\.sh: what [0-9a-f]+ has — nothing to carry for it/)
+    assert.match(same.stdout, /NO {3}nothing to carry: every file is what [0-9a-f]+ has/)
+    assert.doesNotMatch(same.stdout, /host:/)
+
+    // The list by default is every v2-*.sh, most of them as the base has them: the ones to carry are counted
+    // out of all, and the others are named with a line.
+    const all = run('check', 'a.sh', 'b.sh', 'c.sh', 'd.sh')
+    assert.equal(all.status, 3, all.stdout)
+    assert.match(all.stdout, /here: 3 of 4 files to carry/)
+    assert.match(all.stdout, /b\.sh: what [0-9a-f]+ has — nothing to carry for it/)
+    assert.match(all.stdout, /STOP d\.sh: on the host it is neither the copy of [0-9a-f]+ nor the new one/)
+})
+
+// Since Qwen2API-z76 (2026-11-29): v2-acc.sh printed the address of an account's proxy in state and profiles. The
+// rules of the sessions name as unprintable the addresses of accounts, JWTs, the app's key and the worker's token;
+// a proxy's address was not named — it is not printed all the same: a proxy is a letter of its own.
+
+test('v2-acc.sh names a proxy by a letter of its own — the address of a proxy is not what it prints', () => {
+    const script = read('tools/prod-host/v2-acc.sh')
+    assert.match(script, /return "proxy " \+ proxies\.get\(host\)/, 'a letter of its own')
+    // The host of a proxy's URL is looked up once — to tell proxies apart — and is not returned by anything.
+    assert.doesNotMatch(script, /return a\.proxy \? new URL\(a\.proxy\)\.host/)
+    assert.equal([...script.matchAll(/new URL\(a\.proxy\)\.host/g)].length, 1, 'looked up once, to tell proxies apart')
 })
