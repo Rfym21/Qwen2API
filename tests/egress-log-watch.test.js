@@ -464,9 +464,12 @@ test('the shapes it reads are the shapes the code prints', () => {
         [persistence, 'v2 полный вход невозможен (${email})'],
         [read('src/server.js'), 'chatCreationTransport: config.chatCreationTransport'],
         [read('src/server.js'), 'completionsTransport: config.completionsTransport'],
-        // Since Qwen2API-jk9 (2026-11-27): the two lines of a whole answer asked for once more.
-        [read('src/utils/whole-answer-retry.js'), 'logger.warn(`非流式整体重试 (原因: ${reason})`, \'REQUEST\')'],
-        [read('src/utils/whole-answer-retry.js'), 'logger.info(`非流式整体重试成功 (原因: ${reason})`, \'REQUEST\')'],
+        // Since Qwen2API-jk9 (2026-11-27): the two lines of a whole answer asked for once more; since
+        // Qwen2API-6qx (2026-11-29) a stream's own words on them.
+        [read('src/utils/whole-answer-retry.js'), 'logger.warn(`${begunLine} (原因: ${reason})`, \'REQUEST\')'],
+        [read('src/utils/whole-answer-retry.js'), 'logger.info(`${deliveredLine} (原因: ${reason})`, \'REQUEST\')'],
+        [read('src/utils/whole-answer-retry.js'), "whole: ['非流式整体重试', '非流式整体重试成功'],"],
+        [read('src/utils/whole-answer-retry.js'), "streamed: ['流式整体重试', '流式整体重试成功']"],
         // Since Qwen2API-j5f (2026-11-28): the lines of 27.11, and the limits its thresholds come from.
         [read('src/controllers/chat.image.video.js'), "logger.error('图片/视频主流程异常', 'CHAT', '', buildAxiosErrorLog(error))"],
         [read('src/controllers/chat.image.video.js'), "logger.error('OpenAI 图片生成端点处理失败', 'CHAT', '', error)"],
@@ -526,6 +529,11 @@ const retried = (minute, reason, delivered = true) => [
     appLine(minute, 'WARN', 'REQUEST', `⚠️ 非流式整体重试 (原因: ${reason})`),
     ...(delivered ? [appLine(minute, 'INFO', 'REQUEST', `📝 非流式整体重试成功 (原因: ${reason})`)] : [])
 ]
+// The same of a stream asked for once more while nothing of it had reached its client (Qwen2API-6qx).
+const retriedStream = (minute, reason, delivered = true) => [
+    appLine(minute, 'WARN', 'REQUEST', `⚠️ 流式整体重试 (原因: ${reason})`),
+    ...(delivered ? [appLine(minute, 'INFO', 'REQUEST', `📝 流式整体重试成功 (原因: ${reason})`)] : [])
+]
 
 test('a whole answer asked for once more is counted — begun, by why, and delivered — and is not listed as unknown (Qwen2API-jk9)', () => {
     const lines = [
@@ -560,6 +568,35 @@ test('a whole answer asked for once more is counted — begun, by why, and deliv
     assert.match(text, /wholeAnswerRetry\.chats_new_timeout {2}1/)
 })
 
+test('a stream asked for once more while nothing of it had reached its client is counted with the whole answers, and on its own (Qwen2API-6qx)', () => {
+    const lines = [
+        ...STARTUP,
+        ...generation(1),
+        ...retriedStream(2, 'chats_new_timeout'),
+        ...retriedStream(3, 'upstream_5xx, 502'),
+        // Begun, and not delivered: its client went away while the retried stream was under way.
+        ...retriedStream(4, 'upstream_broke, egress_failed', false),
+        ...retried(5, 'chats_new_timeout'),
+        ...generation(20)
+    ]
+    const report = watch.summarize(lines)
+    // Four retries in all — three of a stream — and three answers delivered, two of them streams.
+    assert.equal(report.counts.get('app.wholeAnswerRetry'), 4, 'every retry that began, with a stream and without')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 3, 'every retry whose answer reached the client')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream'), 3, 'the stream\'s that began')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream.delivered'), 2, 'the stream\'s that were delivered')
+    // By why they count with the rest: what comes before the comma.
+    assert.equal(report.counts.get('app.wholeAnswerRetry.chats_new_timeout'), 2)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.upstream_5xx'), 1)
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined, 'the WARN is not an unknown warning')
+    assert.equal(report.unknown.size, 0)
+    const { verdict, why, text } = watch.render(report)
+    assert.equal(verdict, 'OK', why.join('\n'))
+    assert.match(text, /wholeAnswerRetry {2}4/)
+    assert.match(text, /wholeAnswerRetry\.stream {2}3/)
+    assert.match(text, /wholeAnswerRetry\.stream\.delivered {2}2/)
+})
+
 test('the why of a retry the counter reads are the reasons the retry is given, each spelled as the code spells it (Qwen2API-jk9)', () => {
     // Read off the module's own words, without loading it: it brings in the request path and the account manager.
     const helper = read('src/utils/whole-answer-retry.js')
@@ -570,6 +607,17 @@ test('the why of a retry the counter reads are the reasons the retry is given, e
         assert.equal(counts.get('app.wholeAnswerRetry'), 1, reason)
         assert.equal(counts.get(`app.wholeAnswerRetry.${reason}`), 1, reason)
         assert.equal(counts.get('app.wholeAnswerRetry.delivered'), 1, reason)
+        assert.equal(counts.get('app.unclassified.WARN'), undefined, reason)
+        assert.equal(counts.get('app.unclassified.INFO'), undefined, reason)
+    }
+    // The same lines with a stream's own words on them (Qwen2API-6qx): read the same, and counted as a stream's.
+    for (const [, reason] of named) {
+        const counts = watch.summarize(retriedStream(5, `${reason}, something after the comma`)).counts
+        assert.equal(counts.get('app.wholeAnswerRetry'), 1, reason)
+        assert.equal(counts.get(`app.wholeAnswerRetry.${reason}`), 1, reason)
+        assert.equal(counts.get('app.wholeAnswerRetry.delivered'), 1, reason)
+        assert.equal(counts.get('app.wholeAnswerRetry.stream'), 1, reason)
+        assert.equal(counts.get('app.wholeAnswerRetry.stream.delivered'), 1, reason)
         assert.equal(counts.get('app.unclassified.WARN'), undefined, reason)
         assert.equal(counts.get('app.unclassified.INFO'), undefined, reason)
     }

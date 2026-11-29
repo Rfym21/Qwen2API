@@ -63,8 +63,20 @@ test('ctx.js masks a line before it searches it: a match that cuts an address sh
 test('hour-stats.js and count.js read a directory that has the masked copies only — what fetch-logs.sh keeps — and count.js says its usage without a directory', t => {
     const dir = scratch(t)
     fs.writeFileSync(path.join(dir, 'worker.masked.log'), '2026-11-28T10:00:00.000Z request POST /egress -> 200 850ms\n')
-    fs.writeFileSync(path.join(dir, 'app.masked.log'), '2026-11-28 10:00:01 [INFO] [REQUEST] 🌐 发送聊天请求\n')
-    assert.match(run('hour-stats.js', [dir]), /requests \(发送聊天请求\): 1/)
+    fs.writeFileSync(path.join(dir, 'app.masked.log'), [
+        '2026-11-28 10:00:01 [INFO] [REQUEST] 🌐 发送聊天请求',
+        // A whole answer asked for once more, and — since Qwen2API-6qx — a stream too: begun, and delivered.
+        '2026-11-28 10:00:02 [WARN] [REQUEST] ⚠️ 非流式整体重试 (原因: chats_new_timeout)',
+        '2026-11-28 10:00:03 [INFO] [REQUEST] 📝 非流式整体重试成功 (原因: chats_new_timeout)',
+        '2026-11-28 10:00:04 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: upstream_5xx, 502)',
+        '2026-11-28 10:00:05 [INFO] [REQUEST] 📝 流式整体重试成功 (原因: upstream_5xx, 502)',
+        '2026-11-28 10:00:06 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: upstream_broke, egress_failed)'
+    ].join('\n') + '\n')
+    const stats = run('hour-stats.js', [dir])
+    assert.match(stats, /requests \(发送聊天请求\): 1/)
+    assert.match(stats, /jk9 retries started: 3 /)
+    assert.match(stats, /jk9 retries delivered: 2 /)
+    assert.match(stats, /6qx stream retries started: 2 \| delivered: 1/)
     assert.match(run('count.js', [dir]), /egress-stream heads all:/)
     const usage = tool('count.js', [])
     assert.equal(usage.status, 2)

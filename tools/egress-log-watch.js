@@ -31,10 +31,13 @@
  * the relay broke — are counted as what they are, not listed as unknown.
  *
  * Since Qwen2API-jk9 (2026-11-27) the two lines of a whole answer asked for
- * once more are counted the same way: one request without a stream whose
- * first attempt died before a byte reached its client is made again —
+ * once more are counted the same way: one request whose first attempt died
+ * before a byte reached its client is made again — without a stream always,
+ * with a stream while nothing of it was written (Qwen2API-6qx, 2026-11-29) —
  * `app.wholeAnswerRetry`, by why —, and its answer is delivered —
- * `app.wholeAnswerRetry.delivered`. They are a symptom, not a verdict: what
+ * `app.wholeAnswerRetry.delivered`. A stream's retries are counted on their
+ * own as well: `app.wholeAnswerRetry.stream`, `.stream.delivered`. They are a
+ * symptom, not a verdict: what
  * broke is said by the lines that already make the verdict (a stream that
  * ended with an error, an answer that failed under the application), and a
  * retry that was not delivered is not a failure by itself — its client may
@@ -525,16 +528,20 @@ function readAppLine(report, level, message, at) {
         // elsewhere they are failures of their own. Which is which is judged when the feed is over
         // (judgeMediaFailures).
         report.mediaFailures.push(appTime(at))
-    } else if ((found = /^非流式整体重试 \(原因: ([a-z_0-9]+)(?:, .*)?\)$/.exec(message))) {
-        // Since Qwen2API-jk9 (2026-11-27): a request without a stream whose first attempt died before a byte
-        // of its answer reached the client is made once more, whole (src/utils/whole-answer-retry.js). Counted
-        // altogether, and by why: upstream_broke, network_error, upstream_5xx, chats_new_timeout. What the
-        // reason carries after its comma — the relay's code, the status — stays in the line.
+    } else if ((found = /^(非流式|流式)整体重试 \(原因: ([a-z_0-9]+)(?:, .*)?\)$/.exec(message))) {
+        // Since Qwen2API-jk9 (2026-11-27): a request whose first attempt died before a byte of its answer
+        // reached the client is made once more, whole (src/utils/whole-answer-retry.js) — without a stream,
+        // and since Qwen2API-6qx (2026-11-29) with one while nothing of it was written, said with the stream's
+        // own word. Counted altogether, and by why: upstream_broke, network_error, upstream_5xx,
+        // chats_new_timeout. What the reason carries after its comma — the relay's code, the status — stays
+        // in the line. A stream's begun retries are counted on their own as well.
         bump(report, 'app.wholeAnswerRetry')
-        bump(report, `app.wholeAnswerRetry.${found[1]}`)
-    } else if (/^非流式整体重试成功 \(原因: /.test(message)) {
+        bump(report, `app.wholeAnswerRetry.${found[2]}`)
+        if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream')
+    } else if (/^(非流式|流式)整体重试成功 \(原因: /.test(message)) {
         // ...and the retried answer reached the client.
         bump(report, 'app.wholeAnswerRetry.delivered')
+        if (message.startsWith('流式')) bump(report, 'app.wholeAnswerRetry.stream.delivered')
     } else if (message.startsWith('聊天请求传输错误')) {
         // A call the app makes once more, nothing having reached its client yet (src/utils/request.js).
         bump(report, 'app.retried')

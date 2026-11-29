@@ -116,10 +116,12 @@ console.log('requests (发送聊天请求): ' + reqs.length + ' | per 10 min: ' 
 console.log('usage lines (usage source=): ' + count(A, /usage source=/) + ' ' + JSON.stringify(tally(A.filter(x => /usage source=/.test(x.l)), x => (/usage source=(\S+)/.exec(x.l) || [0, '?'])[1])));
 console.log('image/video requests (发送图片视频请求): ' + count(A, /发送图片视频请求/) + ' | file uploads done (文件上传到OSS成功): ' + count(A, /文件上传到OSS成功/));
 console.log('v2 会话已续期: ' + count(A, /v2 会话已续期/) + ' | v2 会话续期失败: ' + count(A, /v2 会话续期失败/) + ' | v2 会话恢复完成: ' + count(A, /v2 会话恢复完成/));
-const retryW = A.filter(x => /\[WARN\].*非流式整体重试 \(原因:/.test(x.l));
-const retryI = A.filter(x => /非流式整体重试成功/.test(x.l));
-console.log('jk9 retries started: ' + retryW.length + ' ' + JSON.stringify(tally(retryW, x => (/非流式整体重试 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
-console.log('jk9 retries delivered: ' + retryI.length + ' ' + JSON.stringify(tally(retryI, x => (/非流式整体重试成功 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
+const retryW = A.filter(x => /\[WARN\].*(?:非流式|流式)整体重试 \(原因:/.test(x.l));
+const retryI = A.filter(x => /(?:非流式|流式)整体重试成功/.test(x.l));
+console.log('jk9 retries started: ' + retryW.length + ' ' + JSON.stringify(tally(retryW, x => (/(?:非流式|流式)整体重试 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
+console.log('jk9 retries delivered: ' + retryI.length + ' ' + JSON.stringify(tally(retryI, x => (/(?:非流式|流式)整体重试成功 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
+// A stream's own words — not the same inside the words of an answer read whole.
+console.log('6qx stream retries started: ' + retryW.filter(x => /(?<!非)流式整体重试 \(/.test(x.l)).length + ' | delivered: ' + retryI.filter(x => /(?<!非)流式整体重试成功/.test(x.l)).length);
 console.log('  started at: ' + times(retryW) + ' | delivered at: ' + times(retryI));
 const errs = A.filter(x => /\[ERROR\]/.test(x.l));
 const warns = A.filter(x => /\[WARN\]/.test(x.l));
