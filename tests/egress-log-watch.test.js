@@ -482,6 +482,10 @@ test('the shapes it reads are the shapes the code prints', () => {
         [read('src/utils/request.js'), ' 的额度在所有可用账户上已用尽，最早 '],
         [read('src/utils/account-rotator.js'), '额度已耗尽，该模型暂停轮询 ${'],
         [read('src/utils/account-rotator.js'), '`账户 ${email} 额度已耗尽，暂停轮询 ${'],
+        // Since Qwen2API-056 (2026-11-30): the one reason of a begun retry that follows a failure line of the app's
+        // (tools/egress-log-watch.js, TAKES_A_FAILURE).
+        [read('src/utils/whole-answer-retry.js'), "const UPSTREAM_5XX = 'upstream_5xx'"],
+        [read('src/utils/whole-answer-retry.js'), 'status >= 500 ? `${UPSTREAM_5XX}, ${status}` : null'],
         // Since Qwen2API-j5f (2026-11-28): the lines of 27.11, and the limits its thresholds come from.
         [read('src/controllers/chat.image.video.js'), "logger.error('图片/视频主流程异常', 'CHAT', '', buildAxiosErrorLog(error))"],
         [read('src/controllers/chat.image.video.js'), "logger.error('OpenAI 图片生成端点处理失败', 'CHAT', '', error)"],
@@ -688,6 +692,187 @@ test('a retry that was not delivered is not told from the lines alone — what e
         appLine(1, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: upstream_broke, egress_failed)'),
         appLine(1, 'ERROR', 'CHAT', '❌ 非流式聊天处理错误')
     ]).counts.get('app.unclassified.ERROR'), undefined)
+})
+
+// Since Qwen2API-056 (2026-11-30): a failure the whole retry took with it is no refusal a client saw — on 29.11 a
+// window read "4 failed" of which three answers were delivered. Which retry takes which line is read off the code, by
+// road (tools/egress-log-watch.js, TAKES_A_FAILURE): a retry made for a 5xx on the head of completions follows the
+// request module's own failure line, written the moment before; a retry of any other reason follows no line the verdict
+// calls failed, and takes nothing — in one log, where requests interleave, the nearest failure line before it would be
+// another request's.
+
+// qwen.ai's status on the head of completions, as the request module logs it (src/utils/request.js): the bare line,
+// and its message on the line after.
+const refusedHead = (minute, status) => [
+    appLine(minute, 'ERROR', 'REQUEST', '❌ 发送聊天请求失败'), `Request failed with status code ${status}`
+]
+// The sentence about the failures taken: taken, delivered, not delivered — or null where it is not printed.
+const TAKEN = /taken by the whole retry before their clients were told of them: (\d+) failure\(s\), delivered (\d+), not delivered (\d+)/
+const saidTaken = text => TAKEN.exec(text)?.slice(1).map(Number) ?? null
+
+test('a chat request failure that the whole retry took with it is not said as failed: taken and delivered — the window of 29.11 reads as it was (Qwen2API-056)', () => {
+    const report = watch.summarize([
+        ...STARTUP,
+        ...generation(1),
+        // Three refusals on the head, each taken by the retry and delivered; a fourth request that failed under the app.
+        ...refusedHead(2, 502), ...retriedStream(2, 'upstream_5xx, 502'),
+        ...refusedHead(3, 503), ...retried(3, 'upstream_5xx, 503'),
+        ...refusedHead(4, 502), ...retriedStream(4, 'upstream_5xx, 502'),
+        appLine(5, 'ERROR', 'CHAT', '❌ 聊天处理错误'),
+        ...generation(20)
+    ])
+    // The lines are counted as every line is: the names and the numbers of the old counters do not move.
+    assert.equal(report.counts.get('app.chatRequestFailed'), 3)
+    assert.equal(report.counts.get('app.chatRequestFailed.502'), 2)
+    assert.equal(report.counts.get('app.chatRequestFailed.503'), 1)
+    assert.equal(report.counts.get('app.wholeAnswerRetry'), 3)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 3)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken'), 3, 'every retry that took a failure line with it')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken.delivered'), 3)
+    assert.equal(report.counts.get('app.unclassified.ERROR'), undefined)
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    const { verdict, why, text } = watch.render(report)
+    // Four failures were in the window; one client was refused.
+    assert.deepEqual(why, ['1 answer(s) failed while the application handled them: 1 with a stream, 0 without'])
+    assert.equal(verdict, 'LOOK', why.join('\n'))
+    assert.deepEqual(saidTaken(text), [3, 3, 0])
+    assert.match(text, /wholeAnswerRetry\.taken {2}3/)
+    assert.match(text, /wholeAnswerRetry\.taken\.delivered {2}3/)
+    // Were the three delivered and nothing else wrong, there would be nothing to look at: a delivered retry is a
+    // symptom, not a refusal.
+    assert.equal(watch.render(watch.summarize([...STARTUP, ...generation(1), ...refusedHead(2, 502), ...retried(2, 'upstream_5xx, 502')])).verdict, 'OK')
+})
+
+test('a taken failure whose retry was refused again is one refusal, said once — the retry\'s own: taken, not delivered (Qwen2API-056)', () => {
+    const report = watch.summarize([
+        ...STARTUP,
+        ...generation(1),
+        ...refusedHead(2, 502), ...retried(2, 'upstream_5xx, 502', false), ...refusedHead(3, 502),
+        ...generation(20)
+    ])
+    assert.equal(report.counts.get('app.chatRequestFailed.502'), 2)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken.delivered'), undefined)
+    const { verdict, why, text } = watch.render(report)
+    assert.deepEqual(why, ['1 chat request(s) failed: 1 with status 502'])
+    assert.equal(verdict, 'LOOK')
+    assert.deepEqual(saidTaken(text), [1, 0, 1])
+})
+
+test('a failure no retry takes is said as failed: with no retry after it, and after a retry of a reason that takes nothing (Qwen2API-056)', () => {
+    // No retry: the client got the error, and the sentence about the taken is not printed.
+    const alone = watch.render(watch.summarize([...refusedHead(2, 502)]))
+    assert.deepEqual(alone.why, ['1 chat request(s) failed: 1 with status 502'])
+    assert.equal(saidTaken(alone.text), null)
+    // A retry of a read that broke follows no failure line of the app's — the code lets the failure out to the retry
+    // before the handler writes its own. The refusal before it is another request's, and stays said.
+    const broke = watch.summarize([...STARTUP, ...generation(1), ...refusedHead(2, 502), ...retriedStream(2, 'upstream_broke, egress_failed'), ...generation(20)])
+    assert.equal(broke.counts.get('app.wholeAnswerRetry.taken'), undefined, 'a broken read takes no failure line')
+    assert.deepEqual(watch.complaints(broke), ['1 chat request(s) failed: 1 with status 502'])
+    assert.equal(saidTaken(watch.render(broke).text), null)
+    // The same when the failure is one the app answered itself: the handler's line is written only where no retry
+    // of that request follows.
+    const handled = watch.summarize([
+        appLine(2, 'ERROR', 'CHAT', '❌ 聊天处理错误'),
+        ...retried(2, 'daily_limit_notice')
+    ])
+    assert.equal(handled.counts.get('app.wholeAnswerRetry.taken'), undefined)
+    assert.deepEqual(watch.complaints(handled), ['1 answer(s) failed while the application handled them: 1 with a stream, 0 without'])
+})
+
+test('a retry that begins after no failure line — a chats/new that did not come back, the notice — takes nothing, and what the verdict says of those roads is as it was (Qwen2API-056)', () => {
+    // chats/new: the worker's line and the request module's, then the retry. The verdict tells the two under chats/new
+    // and under the worker — not under the sentence this change reads — so they are left as they were.
+    const timedOut = watch.summarize([
+        appLine(2, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        appLine(2, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503'),
+        ...retried(2, 'chats_new_timeout')
+    ])
+    assert.equal(timedOut.counts.get('app.wholeAnswerRetry.taken'), undefined)
+    assert.equal(timedOut.counts.get('app.wholeAnswerRetry.delivered'), 1)
+    assert.deepEqual(watch.complaints(timedOut), ['chats/new failed otherwise: upstream_transport_error 1', 'the worker could not serve 1 call(s)'])
+    // The notice: its line is a WARN, and no failure.
+    const notice = watch.summarize([...retried(2, 'daily_limit_notice')])
+    assert.equal(notice.counts.get('app.wholeAnswerRetry.taken'), undefined)
+    assert.deepEqual(watch.complaints(notice), [])
+    // The log may begin between a failure line and the retry that took it: the retry is counted with the others, and
+    // as taken by nothing — its delivery closes no retry.
+    const cut = watch.summarize([...retriedStream(2, 'upstream_5xx, 502')])
+    assert.equal(cut.counts.get('app.wholeAnswerRetry'), 1)
+    assert.equal(cut.counts.get('app.wholeAnswerRetry.delivered'), 1)
+    assert.equal(cut.counts.get('app.wholeAnswerRetry.taken'), undefined)
+    assert.equal(cut.counts.get('app.wholeAnswerRetry.taken.delivered'), undefined)
+    assert.equal(saidTaken(watch.render(cut).text), null)
+})
+
+test('two requests in one log: a retry takes the failure line before it and not another request\'s, and a delivery of another reason closes no retry that took a failure (Qwen2API-056)', () => {
+    // X is refused on the head and its retry begins; Y fails under the app for good; X is delivered. A third request is
+    // refused and its client goes away — no retry. A fourth's read breaks: retried after no failure line, and delivered.
+    const report = watch.summarize([
+        ...STARTUP,
+        ...generation(1),
+        ...refusedHead(2, 502), ...retriedStream(2, 'upstream_5xx, 502', false),
+        appLine(2, 'ERROR', 'ANTHROPIC', '❌ Anthropic Messages 处理错误'),
+        appLine(3, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: upstream_5xx, 502)'),
+        ...refusedHead(3, 503),
+        ...retriedStream(4, 'upstream_broke, egress_failed'),
+        ...generation(20)
+    ])
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken'), 1, "the broken read's retry takes nothing: Y's failure is not its")
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken.delivered'), 1, "X's delivery closes X's retry")
+    assert.deepEqual(watch.complaints(report), [
+        '1 answer(s) failed while the application handled them: 0 with a stream, 0 without, 1 on the Anthropic route',
+        '1 chat request(s) failed: 1 with status 503'
+    ])
+    assert.deepEqual(saidTaken(watch.render(report).text), [1, 1, 0])
+    // A delivery of another reason closes no retry that took a failure: X's retry here is not delivered — its client
+    // went away, and nothing is logged — while two retries that took nothing are delivered after it.
+    const open = watch.summarize([
+        ...refusedHead(2, 502), ...retried(2, 'upstream_5xx, 502', false),
+        ...retriedStream(3, 'upstream_broke, egress_failed'),
+        ...retriedStream(4, 'chats_new_timeout')
+    ])
+    assert.equal(open.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.equal(open.counts.get('app.wholeAnswerRetry.taken.delivered'), undefined)
+    assert.deepEqual(saidTaken(watch.render(open).text), [1, 0, 1])
+    // The nearest failure line is the one taken, never the oldest: a quota refusal that no retry took is said as it was.
+    const nearest = watch.summarize([
+        appLine(1, 'ERROR', 'REQUEST', '❌ 发送聊天请求失败: 账户额度已耗尽'), 'Too Many Requests',
+        ...refusedHead(2, 502), ...retried(2, 'upstream_5xx, 502')
+    ])
+    assert.equal(nearest.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.deepEqual(watch.complaints(nearest), ['1 chat request(s) failed: 1 for a spent quota'])
+    // A report fed again is one long log: the failure of the one feed is taken by the retry of the next.
+    const fed = watch.summarize([...refusedHead(2, 502)])
+    watch.summarize([...retriedStream(3, 'upstream_5xx, 502')], fed)
+    assert.equal(fed.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.equal(fed.counts.get('app.wholeAnswerRetry.taken.delivered'), 1)
+})
+
+test('which failure lines a whole retry can take is read off the code: a 5xx on the head of completions is the request module\'s line before its answer; a handler writes its own line only where no retry of that request follows (Qwen2API-056)', () => {
+    const request = read('src/utils/request.js').split('\n')
+    // The request module writes its failure line before it answers with the status the retry is made for.
+    const answers = request.findIndex(line => line.includes('const upstreamStatus = Number.isInteger(lastError?.response?.status)'))
+    assert.ok(answers > 0, 'the request module answers with the status the retry reads')
+    const bare = request.flatMap((line, at) => line.includes("logger.error('发送聊天请求失败', 'REQUEST', '', lastError.message)") ? [at] : [])
+    assert.equal(bare.length, 2, 'the request module\'s bare failure lines')
+    for (const at of bare) assert.ok(at < answers, `src/utils/request.js:${at + 1}: the failure line is written before the answer`)
+    // A handler writes its line only where no retry follows: the failure is let out to the retry on the line before —
+    // or it is the controller's catch, after the request is over.
+    for (const [file, messages] of [
+        ['src/controllers/chat.js', ['聊天处理错误', '非流式聊天处理错误']],
+        ['src/controllers/anthropic.js', ['Anthropic Messages 处理错误']]
+    ]) {
+        const source = read(file).split('\n')
+        for (const message of messages) {
+            const written = source.flatMap((line, at) => line.includes(`logger.error('${message}'`) ? [at] : [])
+            assert.ok(written.length > 0, `${file}: ${message}`)
+            for (const at of written) {
+                assert.ok(source[at - 1].includes('wholeAnswerRetry?.wants(') || source.slice(0, at).some(line => line.includes('wholeAnswer.run(')),
+                    `${file}:${at + 1}: ${message} is written where a retry may follow`)
+            }
+        }
+    }
 })
 
 // Since Qwen2API-0c6 and Qwen2API-nch (2026-11-26): what the worker says beyond a status, and

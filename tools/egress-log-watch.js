@@ -89,6 +89,16 @@
  * an account added again — each is a sign-in after a restart. Both lines that
  * say it are counted there, a session's and a token's; and not where the app
  * saves nothing (DATA_SAVE_MODE=none, as its start record says).
+ *
+ * Since Qwen2API-056 (2026-11-30) a failure the whole retry took with it is
+ * not said as failed: its client was told nothing of it. Which retry takes
+ * which line is read off the code, by road (TAKES_A_FAILURE) — a retry begun
+ * for a 5xx on the head of completions follows the request module's own
+ * `发送聊天请求失败`, written the moment before. "N chat request(s) failed"
+ * names the lines no retry took; the lines taken are said apart, with how many
+ * of their answers reached the client, and counted as
+ * `app.wholeAnswerRetry.taken` and `.taken.delivered`. The lines are counted
+ * as every line is — the names of the old counters do not move.
  */
 
 // Terminal colors, as the logger writes them on a console.
@@ -114,6 +124,22 @@ const REFUSALS = ['upstream_session_unauthorized', 'upstream_waf_challenge']
 // How a refusal in the body of a 2xx that names no code is counted.
 const NO_CODE = 'no_code'
 const CHAT_REQUEST_FAILED = 'app.chatRequestFailed.'
+// Since Qwen2API-056 (2026-11-30): the reason of a begun whole retry that follows a failure line of the app's —
+// the only one, as the code writes the lines of each road (src/utils/whole-answer-retry.js#reasonFor,
+// src/utils/request.js#sendChatRequest, the handlers of src/controllers/chat.js and src/controllers/anthropic.js):
+//
+//   upstream_5xx         `发送聊天请求失败` — the request module's line, written before it answers with the
+//                        status the retry is made for; the line "chat request(s) failed" is made of.
+//   chats_new_timeout    `Qwen chat creation failed: …`, and before it the worker's `chats/new через signin-worker
+//                        не прошёл` — said by the verdict under chats/new and under the worker; not taken here.
+//   upstream_broke,      none. The handler lets the failure out to the retry before it writes its own: the three
+//   network_error        lines "answer(s) failed while the application handled them" is made of are written only
+//                        where no retry follows — none is the request's to make, or the one made failed itself.
+//   daily_limit_notice   the notice's WARN (app.dailyLimitNotice), which is no failure.
+//
+// So a retry of any other reason takes nothing: the nearest failure line before it in the log would be another
+// request's, for requests are logged as they interleave.
+const TAKES_A_FAILURE = 'upstream_5xx'
 // How long before an app line a navigation's wait that ran out may lie and still be the reload
 // that cut the picture or the video the line is about: that long after the worker gave up
 // waiting, the app may still be writing its error (a slow reload).
@@ -180,7 +206,11 @@ const newReport = () => ({
     // app's clock — or null when no such request is being read (readRemovedEcho). Not printed.
     removedEcho: null,
     // A chat request failed and its message is on the next line (src/utils/request.js): that line is waited for.
-    chatRequestMessage: false
+    chatRequestMessage: false,
+    // Since Qwen2API-056 (2026-11-30): chat requests that failed and no whole retry has taken yet — the names of
+    // their counters, the latest line last (TAKES_A_FAILURE); the lines taken, by the counter of the line; and how
+    // many retries that took one are not delivered yet. Not printed as they are.
+    untaken: [], taken: new Map(), takenOpen: 0
 })
 
 function bump(report, name, by = 1) {
@@ -237,6 +267,19 @@ function judgeMediaFailures(report) {
 }
 
 /**
+ * A chat request that failed on every attempt, by what failed (src/utils/request.js): counted — and, since
+ * Qwen2API-056, kept as one no whole retry has taken yet, the latest line last: the nearest before a retry
+ * that takes a failure (TAKES_A_FAILURE) is its own.
+ * @param {object} report
+ * @param {string} kind - What failed: the status, "quota", "worker.<code>" or "other"
+ */
+function failedChatRequest(report, kind) {
+    const name = CHAT_REQUEST_FAILED + kind
+    bump(report, name)
+    report.untaken.push(name)
+}
+
+/**
  * The kind of a failed chat request whose message came on the line after
  * (src/utils/request.js): qwen.ai's status when it is axios's "Request
  * failed with status code N" — as the console prints it, or under the quotes
@@ -246,7 +289,7 @@ function judgeMediaFailures(report) {
  */
 function saidChatRequestFailure(report, said) {
     const found = said && /^"?Request failed with status code (\d{3})"?$/.exec(said)
-    bump(report, `app.chatRequestFailed.${found ? found[1] : 'other'}`)
+    failedChatRequest(report, found ? found[1] : 'other')
 }
 
 /**
@@ -481,13 +524,13 @@ function readAppLine(report, level, message, at) {
             // The worker could not carry the completions call: counted as the refusal of the worker it always was...
             bump(report, `app.workerRefused.completions.${code}`)
             // ...and as the chat request that failed with it.
-            bump(report, `app.chatRequestFailed.worker.${code}`)
+            failedChatRequest(report, `worker.${code}`)
         } else if (message === '发送聊天请求失败: 账户额度已耗尽') {
-            bump(report, 'app.chatRequestFailed.quota')
+            failedChatRequest(report, 'quota')
         } else if (message === '发送聊天请求失败') {
             report.chatRequestMessage = true
         } else {
-            bump(report, 'app.chatRequestFailed.other')
+            failedChatRequest(report, 'other')
         }
     } else if (message.includes('completions через signin-worker не прошёл')) {
         bump(report, `app.workerRefused.completions.${(/\(([a-z_]+)\)/.exec(message) || [null, 'unreachable'])[1]}`)
@@ -538,10 +581,24 @@ function readAppLine(report, level, message, at) {
         bump(report, 'app.wholeAnswerRetry')
         bump(report, `app.wholeAnswerRetry.${found[2]}`)
         if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream')
-    } else if (/^(非流式|流式)整体重试成功 \(原因: /.test(message)) {
+        // Since Qwen2API-056 (2026-11-30): does the retry take a failure line with it? On the one road where
+        // the code writes one before it (TAKES_A_FAILURE) — the nearest of the request module's, its own.
+        if (found[2] === TAKES_A_FAILURE && report.untaken.length) {
+            const line = report.untaken.pop()
+            bump(report, 'app.wholeAnswerRetry.taken')
+            report.taken.set(line, (report.taken.get(line) || 0) + 1)
+            report.takenOpen++
+        }
+    } else if ((found = /^(非流式|流式)整体重试成功 \(原因: ([a-z_0-9]+)(?:, .*)?\)$/.exec(message))) {
         // ...and the retried answer reached the client.
         bump(report, 'app.wholeAnswerRetry.delivered')
-        if (message.startsWith('流式')) bump(report, 'app.wholeAnswerRetry.stream.delivered')
+        if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream.delivered')
+        // Of the retries that took a failure, the earliest one still open is delivered: the two lines of a retry carry
+        // one reason (utils/whole-answer-retry.js, `run`), and only the road of TAKES_A_FAILURE takes one.
+        if (found[2] === TAKES_A_FAILURE && report.takenOpen > 0) {
+            report.takenOpen--
+            bump(report, 'app.wholeAnswerRetry.taken.delivered')
+        }
     } else if (message.startsWith('聊天请求传输错误')) {
         // A call the app makes once more, nothing having reached its client yet (src/utils/request.js).
         bump(report, 'app.retried')
@@ -697,9 +754,12 @@ function complaints(report) {
     }
     // A chat request that failed on every attempt (src/utils/request.js): its client got an error. Said by what
     // failed, a request once. One the worker did not carry is said by "the worker could not serve" above, though
-    // it is counted here as well (readAppLine).
+    // it is counted here as well (readAppLine). Since Qwen2API-056: a line a whole retry took with it is not
+    // named here — its client was told nothing of it; said apart, under "taken by the whole retry" (render).
     const failedRequests = [...report.counts]
         .filter(([name]) => name.startsWith(CHAT_REQUEST_FAILED) && !name.startsWith(`${CHAT_REQUEST_FAILED}worker.`))
+        .map(([name, hits]) => [name, hits - (report.taken.get(name) || 0)])
+        .filter(([, hits]) => hits > 0)
         .sort(([a], [b]) => a.localeCompare(b))
     if (failedRequests.length) {
         const said = ([name, hits]) => {
@@ -849,6 +909,15 @@ function render(report) {
     if (report.unknown.size) {
         out.push('app errors and warnings this tool does not know (first 10):')
         for (const [shape, hits] of [...report.unknown].slice(0, 10)) out.push(`    ${hits}x  ${shape}`)
+    }
+    // Since Qwen2API-056 (2026-11-30): the failures the whole retry took with their requests, and how many of the
+    // retried answers reached the client. The listing above counts their lines as it counts every line; the verdict
+    // below does not name them as failed. A retry not delivered is no refusal by itself: what ended it — the
+    // failure of the retry itself, or a client that went away — is where it always was.
+    const taken = count('app.wholeAnswerRetry.taken')
+    if (taken) {
+        const delivered = count('app.wholeAnswerRetry.taken.delivered')
+        out.push(`taken by the whole retry before their clients were told of them: ${taken} failure(s), delivered ${delivered}, not delivered ${taken - delivered}`)
     }
     const why = complaints(report)
     let verdict = 'OK'
