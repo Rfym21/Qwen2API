@@ -327,11 +327,16 @@ test('v2-read.sh retry reads the logs of both containers — since the time wher
         appLine(60, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: chats_new_timeout)'),
         appLine(64, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: chats_new_timeout)'),
         // The daily limit (Qwen2API-0mj): the notice, the rotator's two marks, every account out, and the three ways
-        // the request is asked again.
+        // the request is asked again — of the whole retry every switch is a begun line, and the delivered line says
+        // how many there were (Qwen2API-jy9).
         appLine(120, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 ab@example.com 的模型 qwen3.8-max 今日额度已用尽，该模型暂停轮询 60 分钟'),
         appLine(120, 'WARN', 'ACCOUNT', '⚠️ 账户 ab@example.com 模型 qwen3.8-max 额度已耗尽，该模型暂停轮询 60 分钟'),
         appLine(180, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
-        appLine(182, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)'),
+        appLine(181, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(182, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice, 2 switches)'),
+        // And as the logs have it from before Qwen2API-jy9: one switch, and a delivered line that does not say.
+        appLine(185, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: daily_limit_notice)'),
+        appLine(186, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: daily_limit_notice)'),
         appLine(240, 'WARN', 'ANTHROPIC', '⚠️ Anthropic 流式日限额静默重试 (daily_limit_retry)：换一个该模型可用的账户重发本轮'),
         appLine(243, 'INFO', 'ANTHROPIC', '📝 Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)：另一账户答复了本轮，客户端未见限额通知'),
         appLine(300, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: insufficient_quota (daily_limit_retry); retrying with a different healthy account'),
@@ -384,23 +389,27 @@ test('v2-read.sh retry reads the logs of both containers — since the time wher
         assert.deepEqual(asked(), [...list, ...logs], args.join(' '))
         assert.doesNotMatch(asked().join('\n'), /exec|POST|\/egress|\/renew|\/forget|\/v1\//, 'what docker was asked')
         assert.match(stdout, args.length === 2 ? /since 2026-11-30T10:00:00Z, read at \d\d:\d\d:\d\d\.\d{3}Z/ : /since the start of the logs, read at \d\d:\d\d:\d\d\.\d{3}Z/)
-        // The retries, with and without a stream — begun and delivered — and their lines, in the order of the log.
-        assert.match(stdout, /stream begun 1 \| stream delivered 1 \| no-stream begun 2 \| no-stream delivered 2\n/)
-        // The counts line, the lines of the six retries in the order of the log, and the next section's title.
-        const retries = stdout.split('--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)\n')[1].split('\n').slice(0, 8)
+        // The retries, with and without a stream — begun and delivered — and their lines, in the order of the log;
+        // of the notice's whole retry every switch is a begun line (Qwen2API-jy9).
+        assert.match(stdout, /stream begun 2 \| stream delivered 2 \| no-stream begun 3 \| no-stream delivered 2\n/)
+        // The counts line, the lines of the nine in the order of the log, and the next section's title.
+        const retries = stdout.split('--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)\n')[1].split('\n').slice(0, 11)
         assert.deepEqual(retries.map(line => line.replace(/^.*\] /, '')), [
-            'stream begun 1 | stream delivered 1 | no-stream begun 2 | no-stream delivered 2',
+            'stream begun 2 | stream delivered 2 | no-stream begun 3 | no-stream delivered 2',
             '⚠️ 流式整体重试 (原因: upstream_5xx, 502)', '📝 流式整体重试成功 (原因: upstream_5xx, 502)',
             '⚠️ 非流式整体重试 (原因: chats_new_timeout)', '📝 非流式整体重试成功 (原因: chats_new_timeout)',
-            '⚠️ 非流式整体重试 (原因: daily_limit_notice)', '📝 非流式整体重试成功 (原因: daily_limit_notice)',
+            '⚠️ 非流式整体重试 (原因: daily_limit_notice)', '⚠️ 非流式整体重试 (原因: daily_limit_notice)',
+            '📝 非流式整体重试成功 (原因: daily_limit_notice, 2 switches)',
+            '⚠️ 流式整体重试 (原因: daily_limit_notice)', '📝 流式整体重试成功 (原因: daily_limit_notice)',
             '--- daily limit (Qwen2API-0mj)'
         ])
         // The daily limit, by the counter's patterns (tools/egress-log-watch.js): the notice, the rotator's two marks —
-        // one does not count as the other —, every account out, and the three ways of asking again.
+        // one does not count as the other —, every account out, and the three ways of asking again; the delivered
+        // line of the whole retry read with the count of the switches and without it.
         assert.match(stdout, /notices 1 \| a model marked 1 \| an account marked 1 \| every account out for the model 1\n/)
-        assert.match(stdout, /in the Anthropic stream 1 \| delivered 1 \| in an agent's turn 1 \| the request's whole retry 1 \| delivered 1\n/)
+        assert.match(stdout, /in the Anthropic stream 1 \| delivered 1 \| in an agent's turn 1 \| the request's whole retry: begun 3 \(a switch each\) \| delivered 2\n/)
         // The refusals, as the sample counted them; a failed request's line begins with the words of a request.
-        assert.match(stdout, /app: chat requests 2 \| request failed 1 \| chat creation failed 1 \| the worker did not carry 1 \| ERROR 29 \| WARN 9\n/)
+        assert.match(stdout, /app: chat requests 2 \| request failed 1 \| chat creation failed 1 \| the worker did not carry 1 \| ERROR 29 \| WARN 11\n/)
         assert.match(stdout, /worker: egress calls 2 \| egress 504 1 \| chatsNew 502 1 \| stream heads 200 1 \| heads 5xx 2 \| heads 503 1 \| ended 1 \| cancelled 1 \| renew 500 1 \| token-refresh failed 1\n/)
         // Of the error lines — 29 in all — the last twenty: they are the app's own lines, the last of them last.
         const printed = stdout.split('--- error lines of the app (masked, last 20)\n')[1].split('\n').filter(Boolean)

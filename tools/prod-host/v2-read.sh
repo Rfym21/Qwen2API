@@ -79,10 +79,11 @@ case "$MODE" in
     printf '%s\n' "$A" | grep -a -E '整体重试' | cut -c1-170
     # The daily limit (Qwen2API-0mj): the recognition of the notice, the rotator's two marks, every account out for
     # the model, and the three ways the request is asked again — inside the Anthropic stream, inside an agent's
-    # turn, and as the request's whole retry.
+    # turn, and as the request's whole retry; of that one every switch writes a begun line, since Qwen2API-jy9, and
+    # the delivered line says how many there were (before it: one of each).
     echo "--- daily limit (Qwen2API-0mj)"
     echo "notices $(c "$A" '\(daily_limit_notice\)：账户') | a model marked $(c "$A" '账户 \S+ 模型 \S+ 额度已耗尽，该模型暂停轮询 [0-9]+ 分钟') | an account marked $(c "$A" '账户 \S+ 额度已耗尽，暂停轮询 [0-9]+ 分钟') | every account out for the model $(c "$A" ' 的额度在所有可用账户上已用尽，最早 ')"
-    echo "asked again: in the Anthropic stream $(c "$A" 'Anthropic 流式日限额静默重试 \(daily_limit_retry\)') | delivered $(c "$A" 'Anthropic 流式日限额静默重试成功 \(daily_limit_retry_ok\)') | in an agent's turn $(c "$A" '\(daily_limit_retry\); retrying with a different healthy account') | the request's whole retry $(c "$A" '整体重试 \(原因: daily_limit_notice\)') | delivered $(c "$A" '整体重试成功 \(原因: daily_limit_notice\)')"
+    echo "asked again: in the Anthropic stream $(c "$A" 'Anthropic 流式日限额静默重试 \(daily_limit_retry\)') | delivered $(c "$A" 'Anthropic 流式日限额静默重试成功 \(daily_limit_retry_ok\)') | in an agent's turn $(c "$A" '\(daily_limit_retry\); retrying with a different healthy account') | the request's whole retry: begun $(c "$A" '整体重试 \(原因: daily_limit_notice\)') (a switch each) | delivered $(c "$A" '整体重试成功 \(原因: daily_limit_notice[,)]')"
     echo "--- refusals"
     echo "app: chat requests $(c "$A" '发送聊天请求') | request failed $(c "$A" '发送聊天请求失败') | chat creation failed $(c "$A" 'Qwen chat creation failed') | the worker did not carry $(c "$A" 'signin-worker не прошёл') | ERROR $(c "$A" 'ERROR]') | WARN $(c "$A" 'WARN]')"
     echo "worker: egress calls $(c "$V" 'request POST /egress ->') | egress 504 $(c "$V" 'request POST /egress -> 504') | chatsNew 502 $(c "$V" '/api/v2/chats/new -> 502') | stream heads 200 $(c "$V" 'egress-stream [^ ]* -> 200') | heads 5xx $(c "$V" 'egress-stream [^ ]* -> 5') | heads 503 $(c "$V" 'egress-stream [^ ]* -> 503') | ended $(c "$V" 'egress-stream .* end \(') | cancelled $(c "$V" 'egress-stream .* cancelled \(') | renew 500 $(c "$V" 'request POST /renew -> 500') | token-refresh failed $(c "$V" 'token-refresh failed')"
