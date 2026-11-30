@@ -99,3 +99,190 @@ test('cpu-watch.js: the start record names the number of processors `cpus`, and 
     // The commands only: the header’s comment says what the field was called.
     assert.doesNotMatch(source.split('\n').filter(text => !text.startsWith('//')).join('\n'), /\bhz\b/)
 })
+
+// Since Qwen2API-056 (2026-11-30): fetch-logs.sh removes the directory it had the host make once everything of it is
+// here. Here ssh runs the script it is given on this machine, with /root/ made a directory of the test's, and scp
+// copies from it; docker and stat answer as the host's would — the stack is not touched. The repository is a scratch
+// one with the five files the script reads; its v2-save-logs.sh is the repository copy with /root/ made the host of
+// the test's, for it runs as a file of its own.
+// The shell the scripts are written for, as tests/prod-host-scripts.test.js tells it.
+
+const probed = spawnSync('bash', ['-c', 'uname -s'], { encoding: 'utf8' })
+const bashHere = probed.status === 0 && !(process.platform === 'win32' && /linux/i.test(probed.stdout))
+
+test('fetch-logs.sh: a fetch that ends well removes the directory on the host; KEEP_HOST=1 leaves it; a failure at any exit leaves it and says so; a directory that is not what the script made is left with the reason and exit 7', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = scratch(t)
+    const here = name => path.join(dir, name).replace(/\\/g, '/')
+    const host = here('host')
+    fs.mkdirSync(host)
+    const copy = here('repo/tools/prod-host')
+    fs.mkdirSync(copy, { recursive: true })
+    for (const name of ['print.js', 'hour-stats.js']) fs.copyFileSync(path.join(tools, name), path.join(copy, name))
+    fs.copyFileSync(path.join(tools, '..', 'egress-log-watch.js'), `${here('repo/tools')}/egress-log-watch.js`)
+    const saved = read('v2-save-logs.sh').replace(/\/root\//g, () => '${FAKE_ROOT}/')
+    assert.notEqual(saved, read('v2-save-logs.sh'), 'v2-save-logs.sh names /root/ — made the host of the test\'s')
+    fs.writeFileSync(path.join(copy, 'v2-save-logs.sh'), saved)
+    // What the two containers wrote (a generation through the pages), and an app's log with not one line of the app's.
+    const workerLog = here('worker.log'), appLog = here('app.log'), noLog = here('none.log')
+    fs.writeFileSync(workerLog, [
+        '2026-11-30T10:00:01.000Z request POST /egress -> 200 850ms',
+        '2026-11-30T10:00:02.000Z egress /api/v2/chats/new -> 200 (1/16 pages)'
+    ].join('\n') + '\n')
+    fs.writeFileSync(appLog, [
+        '2026-11-30 10:00:01 [INFO] [REQUEST] 🌐 发送聊天请求',
+        '2026-11-30 10:00:02 [INFO] [V2SESSION] ✅ v2 会话已续期 (ab@example.com, 触发原因: timer)'
+    ].join('\n') + '\n')
+    fs.writeFileSync(noLog, '')
+    // The script as it is, with its helpers put in after its first line of code: ssh and scp go to the host of the
+    // test's; docker answers from the two files; stat says what FAKE_OWNER and FAKE_MODE say. Each ssh is written
+    // down by what it was asked to export.
+    const lines = read('fetch-logs.sh').split('\n')
+    const anchor = 'set -u'
+    assert.equal(lines.filter(line => line === anchor).length, 1, `one line «${anchor}» in fetch-logs.sh`)
+    const script = path.join(copy, 'fetch-logs.sh')
+    fs.writeFileSync(script, lines.flatMap(line => line === anchor ? [line, ...[
+        'ssh() {',
+        '  local cmd=${*: -1}; cmd=${cmd% bash -s}',
+        `  printf '%s\\n' "$cmd" >> "${here('ssh.calls')}"`,
+        '  case "${FAKE_SSH_FAIL:-}" in 1) return 255 ;; remove) case "$cmd" in NAME=*) return 255 ;; esac ;; esac',
+        '  ( eval "export $cmd"; sed "s#/root/#$FAKE_ROOT/#g" | bash -s )',
+        '}',
+        'scp() {',
+        '  local dst=${*: -1} src',
+        '  [ "${FAKE_SCP_FAIL:-0}" != 1 ] || return 1',
+        '  for src in "${@: -5:4}"; do src=${src#*:}; cp -f "$FAKE_ROOT/${src#/root/}" "$dst" || return 1; done',
+        '  [ -z "${FAKE_CORRUPT:-}" ] || printf \'garbage\' >> "$dst/$FAKE_CORRUPT"',
+        '  return 0',
+        '}',
+        'docker() {',
+        '  case "$1" in',
+        `    ps) printf '%s\\n' 'qwen2api-m04skwsg8kck8ckwkc04ssss-abc123' 'signin-worker-m04skwsg8kck8ckwkc04ssss-abc123' ;;`,
+        '    logs) case "$2" in *signin-worker*) cat "$FAKE_WORKER" ;; *) cat "$FAKE_APP" ;; esac ;;',
+        '    inspect) [ -z "${FAKE_EXTRA:-}" ] || : > "$FAKE_ROOT/v2-logs-$NAME/$FAKE_EXTRA"; printf \'%s\\n\' \'registry.example/qwen2api:abc1234\' ;;',
+        '  esac',
+        '}',
+        'stat() {',
+        '  case "$2" in %U) printf \'%s\\n\' "${FAKE_OWNER:-root}" ;; %a) printf \'%s\\n\' "${FAKE_MODE:-700}" ;; *) command stat "$@" ;; esac',
+        '}',
+        'export -f docker stat',
+        'export FAKE_WORKER FAKE_APP FAKE_OWNER FAKE_MODE'
+    ]] : [line]).join('\n'))
+    const env = { ...process.env, PROD_HOST: 'fake', FAKE_ROOT: host, FAKE_WORKER: workerLog, FAKE_APP: appLog }
+    const out = name => here(`out/${name}`)
+    // The out dir is the second argument: every run writes under it, into a directory of its name.
+    const run = (name, extra = {}) => spawnSync('bash', [script, name, here('out')], { encoding: 'utf8', env: { ...env, ...extra } })
+    const hostDir = name => path.join(host, `v2-logs-${name}`)
+    const asked = () => fs.existsSync(here('ssh.calls')) ? fs.readFileSync(here('ssh.calls'), 'utf8').split('\n').filter(Boolean) : []
+    const removals = () => asked().filter(call => call.startsWith('NAME=')).length
+    const hostScript = path.join(host, 'v2-save-logs.sh')
+    fs.copyFileSync(path.join(copy, 'v2-save-logs.sh'), hostScript)
+    // The last line of every failure before the removal: what is on the host stays, and how it goes.
+    const kept = (name, why) => `left on the host: /root/v2-logs-${name}${why} — it goes by a fetch that ends well (this script again), or by hand after a look: rm -rf -- /root/v2-logs-${name}\n`
+
+    // A fetch that ends well: the four files are here and as the host printed them, the counter and the statistics
+    // are written, the raw pair is gone — and so is the directory on the host.
+    const ok = run('ok')
+    assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`)
+    assert.match(ok.stdout, /app\.log MATCH [0-9a-f]{64}/)
+    assert.match(ok.stdout, /=== remove on the host: v2-logs-ok\n.*removed \S*\/v2-logs-ok\nremove rc=0/)
+    assert.match(ok.stdout, /removed on the host: \/root\/v2-logs-ok\n$/)
+    assert.equal(fs.existsSync(hostDir('ok')), false, 'the directory on the host is gone')
+    for (const file of ['ok/worker.masked.log', 'ok/app.masked.log', 'ok.counter.txt', 'ok.stats.txt']) assert.ok(fs.existsSync(out(file)), file)
+    for (const name of ['worker.log', 'app.log']) assert.equal(fs.existsSync(out(`ok/${name}`)), false, `the raw ${name} is gone`)
+    assert.equal(removals(), 1, 'one removal asked of the host')
+    assert.match(fs.readFileSync(out('ok/app.masked.log'), 'utf8'), /ab\*\*\*@example\.com/)
+
+    // KEEP_HOST=1: everything here, and the directory on the host left — the host is not asked to remove it.
+    const keptByFlag = run('kept', { KEEP_HOST: '1' })
+    assert.equal(keptByFlag.status, 0, keptByFlag.stdout)
+    assert.ok(fs.existsSync(hostDir('kept')), 'the directory stays')
+    assert.match(keptByFlag.stdout, /left on the host by KEEP_HOST=1: \/root\/v2-logs-kept\n$/)
+    assert.equal(removals(), 1, 'no second removal asked')
+
+    // A failure at each exit before the removal: the directory stays — wanted for the retry and for the look —, the
+    // host is not asked to remove it, and the output says so.
+    const mismatch = run('mismatch', { FAKE_CORRUPT: 'app.log' })
+    const before = removals()
+    assert.equal(mismatch.status, 1, mismatch.stdout)
+    assert.ok(fs.existsSync(hostDir('mismatch')), 'a fetch whose sums did not match leaves the directory')
+    assert.match(mismatch.stdout, /app\.log MISMATCH/)
+    // What the output ends with on a mismatch: the files it kept, then the last line of every failure.
+    assert.ok(mismatch.stdout.endsWith(`=== kept: ${out('mismatch')} (masked copies), ${out('mismatch')}.counter.txt, ${out('mismatch')}.stats.txt\n${kept('mismatch', ' — the sums did not match')}`), mismatch.stdout.slice(-400))
+    // The host's v2-save-logs.sh is not one the script knows: nothing is run on the host; a directory of an earlier
+    // run is as it was.
+    fs.appendFileSync(hostScript, '# changed on the host\n')
+    fs.mkdirSync(hostDir('unknown')); fs.writeFileSync(path.join(hostDir('unknown'), 'marker'), 'earlier\n')
+    const unknown = run('unknown')
+    fs.copyFileSync(path.join(copy, 'v2-save-logs.sh'), hostScript)
+    assert.equal(unknown.status, 3, unknown.stdout)
+    assert.equal(fs.readFileSync(path.join(hostDir('unknown'), 'marker'), 'utf8'), 'earlier\n')
+    assert.ok(unknown.stdout.endsWith(kept('unknown', ' (as an earlier run left it, if there is one)')), unknown.stdout.slice(-400))
+    // ssh failed: whether the directory was made is not known — it stays as it is.
+    fs.mkdirSync(hostDir('sshfail'))
+    const sshFail = run('sshfail', { FAKE_SSH_FAIL: '1' })
+    assert.equal(sshFail.status, 4, sshFail.stdout)
+    assert.ok(fs.existsSync(hostDir('sshfail')))
+    assert.ok(sshFail.stdout.endsWith(kept('sshfail', ' (if this run made it: ssh failed)')), sshFail.stdout.slice(-400))
+    // scp failed, and a log without one line of its side's: the host made the directory, and it stays.
+    const scpFail = run('scpfail', { FAKE_SCP_FAIL: '1' })
+    assert.equal(scpFail.status, 5, scpFail.stdout)
+    assert.ok(fs.existsSync(hostDir('scpfail')), 'made by the host before scp failed')
+    assert.ok(scpFail.stdout.endsWith(kept('scpfail', '')), scpFail.stdout.slice(-400))
+    const noLines = run('empty', { FAKE_APP: noLog })
+    assert.equal(noLines.status, 6, noLines.stdout)
+    assert.ok(fs.existsSync(hostDir('empty')))
+    assert.ok(noLines.stdout.endsWith(kept('empty', '')), noLines.stdout.slice(-400))
+    assert.equal(removals(), before, 'no removal asked of the host on a failure')
+
+    // A directory that is not what the script made is left, with the reason: a fifth entry; another owner; another
+    // mode; a link where a directory should be; and — asked of the removal alone, run as the host runs it — a name
+    // that is not a plain word. The logs are here all the same: exit 7, and the kept files are in their place.
+    const extra = run('extra', { FAKE_EXTRA: 'extra.txt' })
+    assert.equal(extra.status, 7, extra.stdout)
+    assert.ok(fs.existsSync(path.join(hostDir('extra'), 'extra.txt')), 'the directory with the fifth entry stays')
+    assert.match(extra.stdout, /STOP \S*\/v2-logs-extra: 1 entries other than the four files\nremove rc=4/)
+    assert.match(extra.stdout, /NOT REMOVED on the host: \/root\/v2-logs-extra — the reason is above\./)
+    assert.ok(fs.existsSync(out('extra.counter.txt')), 'the counter was written all the same')
+    const foreign = run('foreign', { FAKE_OWNER: 'someone' })
+    assert.equal(foreign.status, 7, foreign.stdout)
+    assert.ok(fs.existsSync(hostDir('foreign')))
+    assert.match(foreign.stdout, /STOP \S*\/v2-logs-foreign: owner someone, mode 700\nremove rc=4/)
+    const open = run('open', { FAKE_MODE: '755' })
+    assert.equal(open.status, 7, open.stdout)
+    assert.ok(fs.existsSync(hostDir('open')))
+    assert.match(open.stdout, /STOP \S*\/v2-logs-open: owner root, mode 755\nremove rc=4/)
+    const elsewhere = here('elsewhere')
+    fs.mkdirSync(elsewhere); fs.writeFileSync(path.join(elsewhere, 'untouched.txt'), 'still here\n')
+    const link = hostDir('link')
+    fs.symlinkSync(elsewhere, link, process.platform === 'win32' ? 'junction' : 'dir')
+    const linked = run('link')
+    assert.equal(linked.status, 7, linked.stdout)
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the link stays')
+    assert.equal(fs.readFileSync(path.join(elsewhere, 'untouched.txt'), 'utf8'), 'still here\n', 'and what it points to')
+    assert.match(linked.stdout, /STOP \S*\/v2-logs-link: not a plain directory\nremove rc=4/)
+    // The removal itself not reaching the host: the logs are here, the directory stays, and it is exit 7.
+    const unreachable = run('unreachable', { FAKE_SSH_FAIL: 'remove' })
+    assert.equal(unreachable.status, 7, unreachable.stdout)
+    assert.ok(fs.existsSync(hostDir('unreachable')))
+    assert.match(unreachable.stdout, /remove rc=255/)
+    // The name, checked on the host too — the removal as the host runs it, alone: a name that is not a plain word is
+    // refused before anything is looked at; a directory that is not there is no error.
+    const text = read('fetch-logs.sh')
+    const removal = /<<'REMOVE'[^\n]*\n([\s\S]*?)\nREMOVE\n/.exec(text)
+    assert.ok(removal, 'the removal the host runs')
+    const alone = here('remove.sh')
+    fs.writeFileSync(alone, removal[1].replace(/\/root\//g, () => `${host}/`) + '\n')
+    fs.mkdirSync(hostDir('two words'))
+    const refused = spawnSync('bash', [alone], { encoding: 'utf8', env: { ...process.env, NAME: 'two words' } })
+    assert.equal(refused.status, 3, refused.stdout)
+    assert.equal(refused.stdout, 'NAME-REFUSED\n')
+    assert.ok(fs.existsSync(hostDir('two words')), 'nothing was looked at, nothing removed')
+    const absent = spawnSync('bash', [alone], { encoding: 'utf8', env: { ...process.env, NAME: 'absent' } })
+    assert.equal(absent.status, 0, absent.stdout)
+    assert.match(absent.stdout, /^absent \S*\/v2-logs-absent\n$/)
+    // And at the very start of the script: a name that is not a plain word is refused before the host is asked
+    // anything.
+    const calls = asked().length
+    assert.equal(run('not a word').status, 2)
+    assert.equal(asked().length, calls, 'the host was not asked')
+})
