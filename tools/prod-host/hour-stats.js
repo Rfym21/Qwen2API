@@ -129,7 +129,7 @@ console.log('jy9 notice switches of the delivered: ' + switches.reduce((sum, n) 
 // A stream's own words — not the same inside the words of an answer read whole.
 console.log('6qx stream retries started: ' + retryW.filter(x => /(?<!非)流式整体重试 \(/.test(x.l)).length + ' | delivered: ' + retryI.filter(x => /(?<!非)流式整体重试成功/.test(x.l)).length);
 console.log('  started at: ' + times(retryW) + ' | delivered at: ' + times(retryI));
-// Since Qwen2API-056 (2026-11-30): the daily limit (Qwen2API-0mj). The lines are the counter's
+// Since Qwen2API-mhz (2026-11-30): the daily limit (Qwen2API-0mj). The lines are the counter's
 // (tools/egress-log-watch.js): the recognition of the notice — app.dailyLimitNotice; the rotator's two marks —
 // app.quotaMarked.model, .account; every account out for the model — app.dailyLimitExhausted; and the three ways
 // the request is asked again — the switch inside the Anthropic stream (app.dailyLimitRetry.stream, .stream.delivered),

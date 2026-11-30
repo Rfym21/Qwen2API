@@ -25,7 +25,9 @@
 # host checks the directory as that script did (del-log-dir.sh of 29.11.2026, sha256
 # cab21387306071132f61ab932960d04905b6df1fe9a4a6ecc69947d89e6c0738): the name is a plain
 # word; it is a directory and not a link; root's, mode 700; nothing inside but the four
-# files. A check that does not hold leaves it and says why. KEEP_HOST=1 leaves it. On
+# files, each a regular file; and the listing that says so must have succeeded — a
+# listing that failed stops the removal. A check that does not hold leaves it and says
+# why. KEEP_HOST=1 leaves it. On
 # any failure before that point it stays — it is wanted for the retry and for the look —
 # and the output says so.
 # Exit: 0 — the four files as the host printed them; 1 — a sha256 differs;
@@ -148,7 +150,11 @@ if [ ! -e "$P" ]; then echo "absent $P"; exit 0; fi
 if [ -L "$P" ] || [ ! -d "$P" ]; then echo "STOP $P: not a plain directory"; exit 4; fi
 owner=$(stat -c %U "$P"); mode=$(stat -c %a "$P")
 if [ "$owner" != root ] || [ "$mode" != 700 ]; then echo "STOP $P: owner $owner, mode $mode"; exit 4; fi
-other=$(find "$P" -mindepth 1 ! -name worker.log ! -name app.log ! -name worker.masked.log ! -name app.masked.log | wc -l)
+for f in worker.log app.log worker.masked.log app.masked.log; do
+  if [ ! -f "$P/$f" ] || [ -L "$P/$f" ]; then echo "STOP $P: $f is not a regular file"; exit 4; fi
+done
+if ! entries=$(find "$P" -mindepth 1 ! -name worker.log ! -name app.log ! -name worker.masked.log ! -name app.masked.log); then echo "STOP $P: could not list it"; exit 4; fi
+other=$(printf '%s\n' "$entries" | grep -c .)
 if [ "$other" != 0 ]; then echo "STOP $P: $other entries other than the four files"; exit 4; fi
 rm -rf -- "$P" || { echo "NO $P: not removed"; exit 5; }
 echo "removed $P"
@@ -170,5 +176,6 @@ if [ "$HOST_RC" != 0 ]; then
   echo "NOT REMOVED on the host: /root/v2-logs-$NAME — the reason is above. It goes by this script again once the cause is gone, or by hand after a look: rm -rf -- /root/v2-logs-$NAME"
   exit 7
 fi
+if grep -q '^absent ' "$LOG"; then echo "nothing to remove on the host: /root/v2-logs-$NAME — it was already gone"; exit 0; fi
 echo "removed on the host: /root/v2-logs-$NAME"
 exit 0

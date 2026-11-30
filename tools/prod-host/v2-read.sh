@@ -21,7 +21,7 @@
 # Runbook: docs/prod-hybrid-deploy.md, «Скрипты хоста в репозитории» — how a copy gets to the host.
 #   bash /root/v2-read.sh count                                 the app's requests since its start, usage lines, streams in flight, the worker's health
 #   bash /root/v2-read.sh window <since ISO> [n worker] [n app] the logs of both containers since the time, masked
-#   bash /root/v2-read.sh retry [since ISO]                     the whole retries begun and delivered, by why; the daily limit; the refusals that reached the client
+#   bash /root/v2-read.sh retry [since ISO]                     the whole retries begun and delivered, and their lines; the daily limit; the refusals that reached the client
 set -u
 S=m04skwsg8kck8ckwkc04ssss
 Q=$(docker ps --format '{{.Names}}' | grep "$S" | grep -v -E 'signin-worker|dnsproxy' | head -n 1)
@@ -74,8 +74,9 @@ case "$MODE" in
     echo "app lines $(printf '%s\n' "$A" | wc -l) | first: $(printf '%s\n' "$A" | head -n 1 | cut -c1-60) | last: $(printf '%s\n' "$A" | tail -n 1 | cut -c1-60)"
     echo "--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)"
     echo "stream begun $(c "$A" ' 流式整体重试 \(') | stream delivered $(c "$A" ' 流式整体重试成功') | no-stream begun $(c "$A" ' 非流式整体重试 \(') | no-stream delivered $(c "$A" ' 非流式整体重试成功')"
-    # The lines themselves: the logger puts its emoji and a space before the message, and the message is one word
-    # before 整体重试 — the volatile sample looked for a space there, and printed nothing.
+    # The lines themselves: the words before 整体重试 — 流式整体重试, 非流式整体重试 — are one word each, with no
+    # space; the volatile sample looked for a space there, and printed nothing. `cut -c` counts bytes: a line cut
+    # inside a character loses that character.
     printf '%s\n' "$A" | grep -a -E '整体重试' | cut -c1-170
     # The daily limit (Qwen2API-0mj): the recognition of the notice, the rotator's two marks, every account out for
     # the model, and the three ways the request is asked again — inside the Anthropic stream, inside an agent's
@@ -85,7 +86,7 @@ case "$MODE" in
     echo "notices $(c "$A" '\(daily_limit_notice\)：账户') | a model marked $(c "$A" '账户 \S+ 模型 \S+ 额度已耗尽，该模型暂停轮询 [0-9]+ 分钟') | an account marked $(c "$A" '账户 \S+ 额度已耗尽，暂停轮询 [0-9]+ 分钟') | every account out for the model $(c "$A" ' 的额度在所有可用账户上已用尽，最早 ')"
     echo "asked again: in the Anthropic stream $(c "$A" 'Anthropic 流式日限额静默重试 \(daily_limit_retry\)') | delivered $(c "$A" 'Anthropic 流式日限额静默重试成功 \(daily_limit_retry_ok\)') | in an agent's turn $(c "$A" '\(daily_limit_retry\); retrying with a different healthy account') | the request's whole retry: begun $(c "$A" '整体重试 \(原因: daily_limit_notice\)') (a switch each) | delivered $(c "$A" '整体重试成功 \(原因: daily_limit_notice[,)]')"
     echo "--- refusals"
-    echo "app: chat requests $(c "$A" '发送聊天请求') | request failed $(c "$A" '发送聊天请求失败') | chat creation failed $(c "$A" 'Qwen chat creation failed') | the worker did not carry $(c "$A" 'signin-worker не прошёл') | ERROR $(c "$A" 'ERROR]') | WARN $(c "$A" 'WARN]')"
+    echo "app: chat requests $(c "$A" '发送聊天请求') (a failed one begins with the same words, and is counted too) | request failed $(c "$A" '发送聊天请求失败') | chat creation failed $(c "$A" 'Qwen chat creation failed') | the worker did not carry $(c "$A" 'signin-worker не прошёл') | ERROR $(c "$A" 'ERROR]') | WARN $(c "$A" 'WARN]')"
     echo "worker: egress calls $(c "$V" 'request POST /egress ->') | egress 504 $(c "$V" 'request POST /egress -> 504') | chatsNew 502 $(c "$V" '/api/v2/chats/new -> 502') | stream heads 200 $(c "$V" 'egress-stream [^ ]* -> 200') | heads 5xx $(c "$V" 'egress-stream [^ ]* -> 5') | heads 503 $(c "$V" 'egress-stream [^ ]* -> 503') | ended $(c "$V" 'egress-stream .* end \(') | cancelled $(c "$V" 'egress-stream .* cancelled \(') | renew 500 $(c "$V" 'request POST /renew -> 500') | token-refresh failed $(c "$V" 'token-refresh failed')"
     echo "--- error lines of the app (masked, last 20)"
     printf '%s\n' "$A" | grep -a -E 'ERROR\]' | cut -c1-230 | tail -n 20

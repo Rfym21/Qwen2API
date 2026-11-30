@@ -408,8 +408,9 @@ test('v2-read.sh retry reads the logs of both containers — since the time wher
         // line of the whole retry read with the count of the switches and without it.
         assert.match(stdout, /notices 1 \| a model marked 1 \| an account marked 1 \| every account out for the model 1\n/)
         assert.match(stdout, /in the Anthropic stream 1 \| delivered 1 \| in an agent's turn 1 \| the request's whole retry: begun 3 \(a switch each\) \| delivered 2\n/)
-        // The refusals, as the sample counted them; a failed request's line begins with the words of a request.
-        assert.match(stdout, /app: chat requests 2 \| request failed 1 \| chat creation failed 1 \| the worker did not carry 1 \| ERROR 29 \| WARN 11\n/)
+        // The refusals, as the sample counted them; a failed request's line begins with the words of a request, and is
+        // counted with them — the line says so.
+        assert.match(stdout, /app: chat requests 2 \(a failed one begins with the same words, and is counted too\) \| request failed 1 \| chat creation failed 1 \| the worker did not carry 1 \| ERROR 29 \| WARN 11\n/)
         assert.match(stdout, /worker: egress calls 2 \| egress 504 1 \| chatsNew 502 1 \| stream heads 200 1 \| heads 5xx 2 \| heads 503 1 \| ended 1 \| cancelled 1 \| renew 500 1 \| token-refresh failed 1\n/)
         // Of the error lines — 29 in all — the last twenty: they are the app's own lines, the last of them last.
         const printed = stdout.split('--- error lines of the app (masked, last 20)\n')[1].split('\n').filter(Boolean)

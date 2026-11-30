@@ -194,6 +194,8 @@ test('fetch-logs.sh: a fetch that ends well removes the directory on the host; K
         '  local cmd=${*: -1}; cmd=${cmd% bash -s}',
         `  printf '%s\\n' "$cmd" >> "${here('ssh.calls')}"`,
         '  case "${FAKE_SSH_FAIL:-}" in 1) return 255 ;; remove) case "$cmd" in NAME=*) return 255 ;; esac ;; esac',
+        // FAKE_REMOVE_ABSENT: the directory is gone by the time the removal asks for it.
+        '  case "$cmd" in NAME=*) [ -z "${FAKE_REMOVE_ABSENT:-}" ] || rm -rf "$FAKE_ROOT/v2-logs-${cmd#NAME=}" ;; esac',
         '  ( eval "export $cmd"; sed "s#/root/#$FAKE_ROOT/#g" | bash -s )',
         '}',
         'scp() {',
@@ -314,6 +316,11 @@ test('fetch-logs.sh: a fetch that ends well removes the directory on the host; K
     assert.equal(unreachable.status, 7, unreachable.stdout)
     assert.ok(fs.existsSync(hostDir('unreachable')))
     assert.match(unreachable.stdout, /remove rc=255/)
+    // The directory gone by the time the removal asks for it: no error, and the output does not claim a removal.
+    const gone = run('gone', { FAKE_REMOVE_ABSENT: '1' })
+    assert.equal(gone.status, 0, gone.stdout)
+    assert.match(gone.stdout, /absent \S*\/v2-logs-gone\nremove rc=0/)
+    assert.match(gone.stdout, /nothing to remove on the host: \/root\/v2-logs-gone — it was already gone\n$/)
     // The name, checked on the host too — the removal as the host runs it, alone: a name that is not a plain word is
     // refused before anything is looked at; a directory that is not there is no error.
     const text = read('fetch-logs.sh')
@@ -329,6 +336,25 @@ test('fetch-logs.sh: a fetch that ends well removes the directory on the host; K
     const absent = spawnSync('bash', [alone], { encoding: 'utf8', env: { ...process.env, NAME: 'absent' } })
     assert.equal(absent.status, 0, absent.stdout)
     assert.match(absent.stdout, /^absent \S*\/v2-logs-absent\n$/)
+    // The four must be regular files, and the listing that counts the rest must have succeeded: a look-alike among
+    // the four stops the removal, and so does a find that cannot run. Here stat is the test's own, as in the script
+    // run — on this machine the owner is not root.
+    const withHostCommands = (name, commands) => spawnSync('bash', ['-c', `${commands} export -f stat find; NAME=${name} bash "${alone}"`], { encoding: 'utf8' })
+    const statOfTheHost = 'stat() { case "$2" in %U) printf \'%s\\n\' root ;; %a) printf \'%s\\n\' 700 ;; *) command stat "$@" ;; esac; }; '
+    fs.mkdirSync(hostDir('lookalike'))
+    for (const file of ['worker.log', 'worker.masked.log', 'app.masked.log']) fs.writeFileSync(path.join(hostDir('lookalike'), file), 'x')
+    fs.symlinkSync(elsewhere, path.join(hostDir('lookalike'), 'app.log'), process.platform === 'win32' ? 'junction' : 'dir')
+    const lookalike = withHostCommands('lookalike', statOfTheHost)
+    assert.equal(lookalike.status, 4, lookalike.stdout)
+    assert.match(lookalike.stdout, /^STOP \S*\/v2-logs-lookalike: app\.log is not a regular file\n$/)
+    assert.ok(fs.existsSync(path.join(hostDir('lookalike'), 'worker.log')), 'nothing removed')
+    assert.equal(fs.readFileSync(path.join(elsewhere, 'untouched.txt'), 'utf8'), 'still here\n')
+    fs.mkdirSync(hostDir('unlisted'))
+    for (const file of ['worker.log', 'app.log', 'worker.masked.log', 'app.masked.log']) fs.writeFileSync(path.join(hostDir('unlisted'), file), 'x')
+    const unlisted = withHostCommands('unlisted', `${statOfTheHost}find() { return 127; }; `)
+    assert.equal(unlisted.status, 4, unlisted.stdout)
+    assert.match(unlisted.stdout, /^STOP \S*\/v2-logs-unlisted: could not list it\n$/)
+    assert.ok(fs.existsSync(path.join(hostDir('unlisted'), 'app.log')), 'a listing that failed removes nothing')
     // And at the very start of the script: a name that is not a plain word is refused before the host is asked
     // anything.
     const calls = asked().length

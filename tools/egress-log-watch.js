@@ -103,8 +103,10 @@
  * `发送聊天请求失败`, written the moment before. "N chat request(s) failed"
  * names the lines no retry took; the lines taken are said apart, with how many
  * of their answers reached the client, and counted as
- * `app.wholeAnswerRetry.taken` and `.taken.delivered`. The lines are counted
- * as every line is — the names of the old counters do not move.
+ * `app.wholeAnswerRetry.taken` and `.taken.delivered`. Of those not delivered
+ * by the end of the feed the verdict complains — the retry may have failed
+ * without a line of its own —, so no refusal is hidden by the subtraction. The
+ * lines are counted as every line is — the names of the old counters do not move.
  */
 
 // Terminal colors, as the logger writes them on a console.
@@ -138,10 +140,14 @@ const CHAT_REQUEST_FAILED = 'app.chatRequestFailed.'
 //                        status the retry is made for; the line "chat request(s) failed" is made of.
 //   chats_new_timeout    `Qwen chat creation failed: …`, and before it the worker's `chats/new через signin-worker
 //                        не прошёл` — said by the verdict under chats/new and under the worker; not taken here.
-//   upstream_broke,      none. The handler lets the failure out to the retry before it writes its own: the three
-//   network_error        lines "answer(s) failed while the application handled them" is made of are written only
-//                        where no retry follows — none is the request's to make, or the one made failed itself.
-//   daily_limit_notice   the notice's WARN (app.dailyLimitNotice), which is no failure.
+//   upstream_broke,      none. The three lines "answer(s) failed while the application handled them" is made of
+//   network_error        are written only where no retry of that request follows — none is the request's to make,
+//                        or the one made failed itself: chat.js asks `wholeAnswerRetry.wants` and lets the failure
+//                        out to the retry before its handlers write their own, and its controller's catch comes
+//                        after `wholeAnswer.run`; the handlers of anthropic.js have no catch of the main read at
+//                        all, and its controller's catch comes after `run` too.
+//   daily_limit_notice   the notice's WARN (app.dailyLimitNotice), which is no failure; since Qwen2API-jy9 a begun
+//                        line for every switch, and a delivered line with their count.
 //
 // So a retry of any other reason takes nothing: the nearest failure line before it in the log would be another
 // request's, for requests are logged as they interleave.
@@ -282,7 +288,10 @@ function judgeMediaFailures(report) {
 function failedChatRequest(report, kind) {
     const name = CHAT_REQUEST_FAILED + kind
     bump(report, name)
-    report.untaken.push(name)
+    // Kept as not taken yet only where a whole retry can take it (TAKES_A_FAILURE): the line a 5xx on the head of
+    // completions makes the request module write is the bare one — its kind, the status, or "other" where its
+    // message has another shape. The quota's and the worker's forms carry no status of qwen.ai's, and no retry follows them.
+    if (kind !== 'quota' && !kind.startsWith('worker.')) report.untaken.push(name)
 }
 
 /**
@@ -611,8 +620,11 @@ function readAppLine(report, level, message, at) {
         // ...and the retried answer reached the client.
         bump(report, 'app.wholeAnswerRetry.delivered')
         if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream.delivered')
-        // Of the retries that took a failure, the earliest one still open is delivered: the two lines of a retry carry
-        // one reason (utils/whole-answer-retry.js, `run`), and only the road of TAKES_A_FAILURE takes one.
+        // Of the retries that took a failure, the earliest one still open is delivered. The delivered line carries
+        // the reason of the request's last attempt (utils/whole-answer-retry.js, `run`): upstream_5xx where the
+        // retried answer came, or — where that answer was the daily-limit notice and the request was switched for it —
+        // daily_limit_notice. A taken retry that ended in such a switch is not closed here, and reads as not delivered:
+        // the safer side, for a delivery read too many would hide what became of the request.
         if (found[2] === TAKES_A_FAILURE && report.takenOpen > 0) {
             report.takenOpen--
             bump(report, 'app.wholeAnswerRetry.taken.delivered')
@@ -787,6 +799,16 @@ function complaints(report) {
         }
         why.push(`${failedRequests.reduce((sum, [, hits]) => sum + hits, 0)} chat request(s) failed: ${failedRequests.map(said).join(', ')}`)
     }
+    // ...and of the failures a whole retry took with it (readAppLine, TAKES_A_FAILURE), those whose retried answer
+    // has not reached the client by the end of the feed. A taken failure is no refusal while its answer is on the
+    // way; not delivered, it may be one: the retry can fail without a line of its own — an answer that came back
+    // empty or cut, a stream's error frame, an agent's gate —, or its client can have gone away, or it can still be
+    // under way. The lines do not tell these apart, and the verdict stays on the refusal's side, where it was
+    // before the subtraction. A delivery read too few (the comment at the delivered line) lands here too.
+    const notDelivered = count('app.wholeAnswerRetry.taken') - count('app.wholeAnswerRetry.taken.delivered')
+    if (notDelivered > 0) {
+        why.push(`${notDelivered} failure(s) the whole retry took whose retried answer has not reached the client — the retry failed without a line of its own, or its client went away, or it is still under way`)
+    }
     // The worker's own answer to an egress call that was not a success. The app's
     // line says which code when the app's log is in the feed; the worker's alone still says it happened.
     const notServed = [...report.counts].filter(([name]) => /^workerHttp\.egress\.([3-5]\d\d)$/.test(name))
@@ -930,8 +952,7 @@ function render(report) {
     }
     // Since Qwen2API-056 (2026-11-30): the failures the whole retry took with their requests, and how many of the
     // retried answers reached the client. The listing above counts their lines as it counts every line; the verdict
-    // below does not name them as failed. A retry not delivered is no refusal by itself: what ended it — the
-    // failure of the retry itself, or a client that went away — is where it always was.
+    // below does not name them as failed — but for those not delivered, which it complains of (complaints).
     const taken = count('app.wholeAnswerRetry.taken')
     if (taken) {
         const delivered = count('app.wholeAnswerRetry.taken.delivered')
