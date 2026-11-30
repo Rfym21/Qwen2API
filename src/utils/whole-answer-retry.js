@@ -67,11 +67,28 @@
  * failure out to the retry only from before that first write: it asks `wants` before answering a
  * failure itself, as the handlers of a whole answer do, and resolves with true once the stream was
  * delivered to its end.
+ *
+ * The daily-limit notice gets the request its one retry too (Qwen2API-0mj, 2026-11-30). An answer
+ * that is the notice — qwen's "You've reached today's <model> limit", which comes as a normal 200 — is
+ * not a death of the attempt but a wall: the pair "account + model" is put out of rotation by the
+ * handler (utils/upstream-error.js#noteDailyLimitNotice) and the error of the recognition is let out
+ * as a DailyLimitNoticeError. Then the request is made once more from its start, and the account is
+ * taken for the model again — so it is another account, one whose mark is not for this model — and
+ * the client never learns there was a first one. What the notice's retry asks beyond the whole
+ * retry's own conditions: that nothing reached the client (`spoken`), and
+ * that the request is not bound to one account (`pinned`) — a request whose pictures were uploaded
+ * from an account's page cannot be served by another. It is the request's ONE retry, the same budget
+ * the whole retry is: asked for a death or for the notice, there is no third request. A second notice,
+ * on the account it switched to, is answered as the 429 it is, never a chain. A notice whose retry
+ * could not even start, there being no other account for the model, is answered as that same 429 and
+ * not as the refusal's 503.
  */
 
 const { logger } = require('./logger')
 const { isRetryableNetworkError } = require('./request.js')
-const { ChatCreationError, UpstreamResponseError, isContextAttachmentError } = require('./upstream-error.js')
+const {
+  ChatCreationError, UpstreamResponseError, isContextAttachmentError, DailyLimitNoticeError
+} = require('./upstream-error.js')
 const { COMPLETIONS_TIMEOUT_MS } = require('./browser-egress.js')
 
 // How old a request may be and still get its whole retry: half of what qwen.ai may take to
@@ -96,6 +113,10 @@ const BROKEN = 'upstream_broke'
 const NETWORK_ERROR = 'network_error'
 const UPSTREAM_5XX = 'upstream_5xx'
 const CHATS_NEW_TIMED_OUT = 'chats_new_timeout'
+
+// How they name the retry made for the daily-limit notice (Qwen2API-0mj): the same two lines, with
+// this reason — the counter of the logs reads it as it reads the others.
+const DAILY_LIMIT = 'daily_limit_notice'
 
 // How the log lines name the retry — begun, and delivered — of an answer read whole, and of a
 // stream (Qwen2API-6qx). The counter of the logs reads both (tools/egress-log-watch.js).
@@ -193,15 +214,30 @@ const CLIENT_LEFT = Symbol('client left')
  *   to the client (res.headersSent). A first attempt that died after that is not the retry's:
  *   what a stream delivered cannot be taken back. A request without a stream has none — its
  *   answer is not written until it is whole.
+ * @param {() => boolean} [request.pinned] - Whether the request can be served by the account it began
+ *   on and no other (its pictures were uploaded from that account's page). Such a request is not
+ *   asked again for the daily-limit notice; the whole retry is not touched by it (Qwen2API-0mj).
  * @returns {{run: Function, wants: Function}}
  */
-const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null } = {}) => {
+const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null, pinned = null } = {}) => {
     const startedAt = clock()
     const gone = () => client?.gone() === true
     // The words of this request's two lines
     const [begunLine, deliveredLine] = streamed ? LINES.streamed : LINES.whole
-    // Said once the retry is under way: there is no third request.
+    // Said once the retry is under way — for a death or for the notice: there is no third request.
     let spent = false
+    // The error of the notice the retry under way is for, kept for the 429 when its send is refused.
+    let lastNotice = null
+
+    /**
+     * Whether the daily-limit notice gets this request asked again: its budget is unspent, no other
+     * retry was made for it already, the client is there, has been told nothing, and the request is
+     * not bound to one account.
+     * @param {DailyLimitNoticeError} notice
+     * @returns {boolean}
+     */
+    const wantsNotice = (notice) => !spent && notice.dailyLimitRetried !== true && !gone() &&
+        spoken?.() !== true && pinned?.() !== true
 
     /**
      * What a first attempt's death gets: the reason of the retry, CLIENT_LEFT — or null, and
@@ -227,10 +263,13 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
          * both nothing is the handler's to answer — `run` makes the request once more, or ends it
          * for the client that left. False for everything else, and then the handler answers as it
          * always did — a stream too once it has said something to its client.
+         * Since Qwen2API-0mj: true for the daily-limit notice while the request has its retry for it.
          * @param {Error} error - As the read of the answer ended
          * @returns {boolean}
          */
-        wants: (error) => !spent && judge({ broke: error }) !== null,
+        wants: (error) => error instanceof DailyLimitNoticeError
+            ? wantsNotice(error)
+            : !spent && judge({ broke: error }) !== null,
 
         /**
          * One request answered whole, with its one retry.
@@ -276,6 +315,21 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                         failure = { broke: error }
                     }
                 }
+
+                // Since Qwen2API-0mj (2026-11-30): the answer was the daily-limit notice. Asked again while
+                // the request has its retry for it; otherwise the notice's error goes back as it is, for
+                // the controller to answer the 429.
+                if (failure.broke instanceof DailyLimitNoticeError) {
+                    if (!wantsNotice(failure.broke)) throw failure.broke
+                    reason = DAILY_LIMIT
+                    spent = true
+                    lastNotice = failure.broke
+                    logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
+                    continue
+                }
+                // The notice's retry could not start: no other account for the model, most likely. That is
+                // the notice's own 429, with its Retry-After — not the refusal's 503.
+                if (reason === DAILY_LIMIT && failure.refused) throw lastNotice
 
                 const verdict = reason ? null : judge(failure)
                 if (verdict === CLIENT_LEFT || (reason && gone())) return false

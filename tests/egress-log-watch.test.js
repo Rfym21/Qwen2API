@@ -470,6 +470,15 @@ test('the shapes it reads are the shapes the code prints', () => {
         [read('src/utils/whole-answer-retry.js'), 'logger.info(`${deliveredLine} (原因: ${reason})`, \'REQUEST\')'],
         [read('src/utils/whole-answer-retry.js'), "whole: ['非流式整体重试', '非流式整体重试成功'],"],
         [read('src/utils/whole-answer-retry.js'), "streamed: ['流式整体重试', '流式整体重试成功']"],
+        // Since Qwen2API-0mj (2026-11-30): the daily-limit notice — its line, the reason of the retry made for
+        // it, and the two switches made inside a turn.
+        [read('src/utils/upstream-error.js'), "const DAILY_LIMIT_NOTICE_LOG = 'daily_limit_notice'"],
+        [read('src/utils/upstream-error.js'), "const DAILY_LIMIT_RETRY_LOG = 'daily_limit_retry'"],
+        [read('src/utils/upstream-error.js'), 'Qwen 日限额通知 (${DAILY_LIMIT_NOTICE_LOG})：账户'],
+        [read('src/utils/whole-answer-retry.js'), "const DAILY_LIMIT = 'daily_limit_notice'"],
+        [read('src/controllers/anthropic.js'), 'Anthropic 流式日限额静默重试 (${DAILY_LIMIT_RETRY_LOG})'],
+        [read('src/controllers/anthropic.js'), 'Anthropic 流式日限额静默重试成功 (${DAILY_LIMIT_RETRY_LOG}_ok)'],
+        [read('src/utils/openai-agent-runtime.js'), "${error.code}${error instanceof DailyLimitNoticeError ? ` (${DAILY_LIMIT_RETRY_LOG})` : ''}; retrying with a different healthy account"],
         // Since Qwen2API-j5f (2026-11-28): the lines of 27.11, and the limits its thresholds come from.
         [read('src/controllers/chat.image.video.js'), "logger.error('图片/视频主流程异常', 'CHAT', '', buildAxiosErrorLog(error))"],
         [read('src/controllers/chat.image.video.js'), "logger.error('OpenAI 图片生成端点处理失败', 'CHAT', '', error)"],
@@ -600,8 +609,10 @@ test('a stream asked for once more while nothing of it had reached its client is
 test('the why of a retry the counter reads are the reasons the retry is given, each spelled as the code spells it (Qwen2API-jk9)', () => {
     // Read off the module's own words, without loading it: it brings in the request path and the account manager.
     const helper = read('src/utils/whole-answer-retry.js')
-    const named = [...helper.matchAll(/^const (?:BROKEN|NETWORK_ERROR|UPSTREAM_5XX|CHATS_NEW_TIMED_OUT) = '([a-z_0-9]+)'$/gm)]
-    assert.deepEqual(named.map(([, reason]) => reason).sort(), ['chats_new_timeout', 'network_error', 'upstream_5xx', 'upstream_broke'])
+    // Since Qwen2API-0mj: the daily-limit notice is a reason too — the request's one retry, asked for it.
+    const named = [...helper.matchAll(/^const (?:BROKEN|NETWORK_ERROR|UPSTREAM_5XX|CHATS_NEW_TIMED_OUT|DAILY_LIMIT) = '([a-z_0-9]+)'$/gm)]
+    assert.deepEqual(named.map(([, reason]) => reason).sort(),
+        ['chats_new_timeout', 'daily_limit_notice', 'network_error', 'upstream_5xx', 'upstream_broke'])
     for (const [, reason] of named) {
         const counts = watch.summarize(retried(5, `${reason}, something after the comma`)).counts
         assert.equal(counts.get('app.wholeAnswerRetry'), 1, reason)
@@ -621,6 +632,33 @@ test('the why of a retry the counter reads are the reasons the retry is given, e
         assert.equal(counts.get('app.unclassified.WARN'), undefined, reason)
         assert.equal(counts.get('app.unclassified.INFO'), undefined, reason)
     }
+})
+
+test('the daily-limit notice is counted — seen, and switched away from inside a stream or a turn — and is no complaint (Qwen2API-0mj)', () => {
+    // What the app logs when qwen answers with the notice (src/utils/upstream-error.js#noteDailyLimitNotice, and the
+    // switches of src/controllers/anthropic.js and src/utils/openai-agent-runtime.js). The account on the line goes
+    // nowhere; the limit is qwen's, and nothing of it is the app's to be complained of.
+    const lines = [
+        appLine(1, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 one@example.invalid 的模型 qwen3.8-max 今日额度已用尽，该模型暂停轮询 60 分钟'),
+        appLine(1, 'WARN', 'ANTHROPIC', '⚠️ Anthropic 流式日限额静默重试 (daily_limit_retry)：换一个该模型可用的账户重发本轮'),
+        appLine(1, 'INFO', 'ANTHROPIC', '📝 Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)：另一账户答复了本轮，客户端未见限额通知'),
+        appLine(2, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 two@example.invalid 的模型 qwen3.7-plus 今日额度已用尽，该模型暂停轮询 60 分钟'),
+        appLine(2, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: RateLimited (daily_limit_retry); retrying with a different healthy account'),
+        appLine(2, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(2, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)')
+    ]
+    const report = watch.summarize(lines)
+    assert.equal(report.counts.get('app.dailyLimitNotice'), 2)
+    assert.equal(report.counts.get('app.dailyLimitRetry.stream'), 1)
+    assert.equal(report.counts.get('app.dailyLimitRetry.stream.delivered'), 1)
+    assert.equal(report.counts.get('app.dailyLimitRetry.agent'), 1)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.daily_limit_notice'), 1)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 1)
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    assert.equal(report.counts.get('app.unclassified.INFO'), undefined)
+    assert.equal(report.unknown.size, 0)
+    assert.doesNotMatch(JSON.stringify([...report.unknown.keys()]), /example\.invalid/)
+    assert.deepEqual(watch.complaints(report), [])
 })
 
 test('a retry that was not delivered is not told from the lines alone — what ended it is, where it always was (Qwen2API-jk9)', () => {

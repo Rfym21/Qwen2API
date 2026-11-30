@@ -12,7 +12,8 @@ const { mergeUpstreamUsage } = require('./precise-tokenizer.js')
 const { createUpstreamDeltaNormalizer, createClientToolNamePredicate } = require('./chat-helpers.js')
 const {
   assertNoUpstreamFailure, UpstreamResponseError, isRateLimitError, isWafChallengeError,
-  openAIErrorShape, unclassifiedFailure, upstreamModelOf, assertAnswerIsNotDailyLimitNotice
+  openAIErrorShape, unclassifiedFailure, upstreamModelOf, assertAnswerIsNotDailyLimitNotice,
+  DailyLimitNoticeError, DAILY_LIMIT_RETRY_LOG
 } = require('./upstream-error.js')
 const { recordFailedAccount, createAccountReplayBody } = require('./agent-account-failover.js')
 const {
@@ -760,6 +761,8 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
   const attemptedAccounts = new Set(currentAccount?.email ? [currentAccount.email] : [])
   let deliveredOutput = false
   let challengeFailovers = 0
+  // Since Qwen2API-0mj (2026-11-30): the switches made for the daily-limit notice — one at most.
+  let noticeSwitches = 0
   const observeDelivery = callback => typeof callback === 'function'
     ? async (text, metadata) => {
         if (text) deliveredOutput = true
@@ -814,6 +817,10 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       )
     } catch (error) {
       if (!(error instanceof UpstreamResponseError)) throw error
+      // Since Qwen2API-0mj (2026-11-30): the notice gets the turn ONE switch to another account. A second notice,
+      // on the account it switched to, is the limit of that pair too, and goes back as the 429 it is: the frame
+      // error's quota keeps its rule of the attempt budget, the notice never becomes a chain of switches.
+      if (error instanceof DailyLimitNoticeError && noticeSwitches >= 1) throw error
       // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.
       recordFailedAccount(error, currentAccount, upstreamModelOf(retryBaseBody))
       const quotaFailure = isRateLimitError(error)
@@ -833,7 +840,8 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) throw error
       attemptedAccounts.add(replacementAccount.email)
       if (challengeFailure) challengeFailovers += 1
-      logger.warn(`Agent attempt ${attemptNumber}/${maxAttempts}: ${error.code}; retrying with a different healthy account`, 'AGENT')
+      if (error instanceof DailyLimitNoticeError) noticeSwitches += 1
+      logger.warn(`Agent attempt ${attemptNumber}/${maxAttempts}: ${error.code}${error instanceof DailyLimitNoticeError ? ` (${DAILY_LIMIT_RETRY_LOG})` : ''}; retrying with a different healthy account`, 'AGENT')
       currentAccount = replacementAccount
       // Re-externalize the original complete prompt; never reuse another account's
       // conversation IDs or a shortened prompt. A quota switch also re-uploads the history.

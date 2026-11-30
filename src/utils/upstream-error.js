@@ -385,8 +385,9 @@ class DailyLimitNoticeError extends UpstreamResponseError {
   }
 }
 
-/** What the log line of a recognition is found by. */
+/** What the log lines are found by: a recognition, and the retry it is followed by where there is one. */
 const DAILY_LIMIT_NOTICE_LOG = 'daily_limit_notice';
+const DAILY_LIMIT_RETRY_LOG = 'daily_limit_retry';
 
 /**
  * An answer turned out to be the daily-limit notice: the pair "account + model" goes out of rotation
@@ -434,6 +435,74 @@ const noteDailyLimitNotice = (account, model = null) => {
 const assertAnswerIsNotDailyLimitNotice = (answer, reasoning, account, model = null) => {
   if (!isDailyLimitNoticeAnswer(answer, reasoning)) return;
   throw noteDailyLimitNotice(account, model);
+};
+
+/**
+ * Watches the text of an answer as it streams, for the daily-limit notice.
+ *
+ * The notice is read whole at the end of an answer (assertAnswerIsNotDailyLimitNotice); in a stream
+ * that would leave the client with the text first. So while the text so far is still the START of the
+ * notice it is held back here — nothing is written — and given back whole the moment it stops being
+ * that start: unchanged, in order, a frame or two late. Only an answer that turns out to be the notice,
+ * whole, is never written: the error of the recognition takes its place, while the response is still
+ * free to be asked again on another account or answered 429. Edge whitespace is allowed, as the
+ * recognizer allows it: at the start it is written at once, at the end it is kept waiting — a text that
+ * is the notice and then whitespace may still get a word after it, and is released then, not before.
+ *
+ * Whitespace alone is never held. A piece that is nothing but whitespace goes out at once, where it
+ * came — an answer that opens with a line break keeps it in front of what follows it, a tool call or a
+ * block, as it always did — and the watch stays on for the words after it.
+ *
+ * The hold lasts while the text is a start of the notice and no longer. Nothing here keeps time: an
+ * answer that stalls right after "You've" is held until it goes on or ends, as it is.
+ *
+ * @returns {{ push(text: string): string|null, release(): string, end(): { notice: boolean, held: string } }}
+ *   push — one piece of the answer's text: null while it is held; or everything to write now — what was
+ *   held and the piece itself — once it is not the notice's start, from when on the watch is off and
+ *   every piece comes back as it went in. release — something of another kind is about to be written
+ *   before the answer's text goes on: what was held comes back now, in order, and the watch is off;
+ *   with nothing held it decides nothing, and the watch stays on.
+ *   end — the answer is over: `notice` true when what was held is the notice (and nothing is to be
+ *   written), else false with `held` the text still held back.
+ */
+const createDailyLimitNoticeWatch = () => {
+  let held = '';
+  let watching = true;
+  return {
+    push(text) {
+      if (!watching) return text;
+      // What must be a start of the notice: the text without the whitespace of its edges.
+      const core = `${held}${text}`.trim();
+      if (core === '') {
+        const out = held + text;
+        held = '';
+        return out;
+      }
+      if (DAILY_LIMIT_NOTICE.startsWith(core)) {
+        held += text;
+        return null;
+      }
+      watching = false;
+      const out = held + text;
+      held = '';
+      return out;
+    },
+    release() {
+      // With nothing held it decides nothing: the watch stays on for the text that is still to come.
+      if (held === '') return '';
+      watching = false;
+      const out = held;
+      held = '';
+      return out;
+    },
+    end() {
+      const out = held;
+      held = '';
+      watching = false;
+      const notice = isDailyLimitNotice(out);
+      return { notice, held: notice ? '' : out };
+    }
+  };
 };
 
 /**
@@ -689,7 +758,9 @@ module.exports = {
   DAILY_LIMIT_NOTICE,
   DAILY_LIMIT_COOLDOWN_SECONDS,
   DAILY_LIMIT_NOTICE_LOG,
+  DAILY_LIMIT_RETRY_LOG,
   DailyLimitNoticeError,
+  createDailyLimitNoticeWatch,
   isDailyLimitNotice,
   isDailyLimitNoticeAnswer,
   noteDailyLimitNotice,

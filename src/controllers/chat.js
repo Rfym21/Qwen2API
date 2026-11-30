@@ -23,7 +23,10 @@ const {
     unclassifiedFailure,
     openAIErrorShape,
     upstreamModelOf,
-    assertAnswerIsNotDailyLimitNotice
+    assertAnswerIsNotDailyLimitNotice,
+    createDailyLimitNoticeWatch,
+    DailyLimitNoticeError,
+    DAILY_LIMIT_NOTICE
 } = require('../utils/upstream-error.js')
 const { runOpenAIAgentTurn } = require('../utils/openai-agent-runtime.js')
 
@@ -426,6 +429,9 @@ const handleOpenAIAgentStream = async (
         // Since Qwen2API-6qx (2026-11-29): a stream that died before its first byte reached the client is the
         // request's whole retry to make, and making it is the caller's (utils/whole-answer-retry.js) — as in the
         // handler of a whole answer below. Asked of the retry first: wants() is false once anything was written.
+        // Since Qwen2API-0mj (2026-11-30): the daily-limit notice does not get the request's retry here either —
+        // its one switch to another account is the runtime's own, made inside the turn; and by the time its error
+        // comes out the stream is committed (the notice's first frame committed it), which wants() reads.
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
@@ -560,7 +566,9 @@ const handleOpenAIAgentNonStream = async (
         // turn read from its first frame. Only such a break is let out — of a round's answer as it was read;
         // never a call refused on a correcting round of this turn's, whatever the word on it — and only while
         // the request still has its retry. Every other failure is answered below, as before.
-        if (options.wholeAnswerRetry?.wants(error)) throw error
+        // Since Qwen2API-0mj (2026-11-30): not for the daily-limit notice — its one switch to another account
+        // is the runtime's own, made inside the turn; the request's retry is not a second one.
+        if (!(error instanceof DailyLimitNoticeError) && options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI 非流式 Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
             noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount, upstreamModelOf(requestBody))
@@ -649,6 +657,12 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
         // when the stream is over — an answer with no text at all is judged by it (isDailyLimitNoticeAnswer).
         let reasoningText = ''
 
+        // Since Qwen2API-0mj (2026-11-30): the text of the answer is held back while it is still the start of
+        // qwen's daily-limit notice (utils/upstream-error.js#createDailyLimitNoticeWatch), so that an answer
+        // that turns out to be the notice never reaches the client, and the response stays free to be asked
+        // again on another account. Decided by settleDailyLimitNotice when the answer is over.
+        let noticeWatch = createDailyLimitNoticeWatch()
+
         // 提取prompt文本用于token估算
         let promptText = ''
         if (requestBody && requestBody.messages) {
@@ -668,7 +682,11 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
          */
         const writeContentDelta = (text) => {
             if (!text) return
-            visibleContent += text
+            // Since Qwen2API-0mj (2026-11-30): null while the text is held back as a possible start of the
+            // daily-limit notice; otherwise everything to write now — what was held and this piece, in order.
+            const out = noticeWatch.push(text)
+            if (out === null) return
+            visibleContent += out
             res.write(`data: ${JSON.stringify({
                 "id": `chatcmpl-${message_id}`,
                 "object": "chat.completion.chunk",
@@ -676,11 +694,24 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
                 "choices": [
                     {
                         "index": 0,
-                        "delta": { "content": text },
+                        "delta": { "content": out },
                         "finish_reason": null
                     }
                 ]
             })}\n\n`)
+        }
+
+        /**
+         * Since Qwen2API-0mj (2026-11-30): the answer is over — what the watch held back is decided.
+         * Not the notice: the text is written now, whole and unchanged, and the answer goes on as before.
+         * The notice: the pair "account + model" is put out of rotation and the error is thrown, before a
+         * byte of it reached the client.
+         * @param {Object|null} account - 本次答复的账户
+         */
+        const settleDailyLimitNotice = (account) => {
+            const { notice, held } = noticeWatch.end()
+            if (held) writeContentDelta(held)
+            if (notice) assertAnswerIsNotDailyLimitNotice(DAILY_LIMIT_NOTICE, '', account, upstreamModelOf(requestBody))
         }
 
         /**
@@ -834,9 +865,11 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
 
         await pipeUpstream(response)
 
-        // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not
-        // an answer — read here, with the stream over and its text whole. The pair "account + model" is
-        // put out of rotation, and the catch below closes the stream with the error frame of the quota.
+        // Since Qwen2API-0mj (2026-11-30): what the watch held back is decided first — a start of the notice
+        // that is not the notice is written whole — and then the answer is read as a whole one is: qwen's
+        // daily-limit notice is the limit, not an answer. The pair "account + model" is put out of rotation,
+        // and the catch below asks for the retry on another account or answers the quota's error.
+        settleDailyLimitNotice(options.currentAccount)
         assertAnswerIsNotDailyLimitNotice(
             visibleContent, reasoningText, options.currentAccount, upstreamModelOf(requestBody)
         )
@@ -858,7 +891,9 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
                 const retryResp = await requestSender(retryBody, options.upstreamOptions || {})
                 if (retryResp.status && retryResp.response) {
                     upstreamFinishReason = null
+                    noticeWatch = createDailyLimitNoticeWatch()
                     await pipeUpstream(retryResp.response)
+                    settleDailyLimitNotice(retryResp.currentAccount || options.currentAccount)
                     assertAnswerIsNotDailyLimitNotice(
                         visibleContent, reasoningText,
                         retryResp.currentAccount || options.currentAccount, upstreamModelOf(requestBody)
@@ -1287,7 +1322,10 @@ const handleChatCompletion = async (req, res) => {
     const wholeAnswer = createWholeAnswerRetry({
         client,
         streamed: !!stream,
-        spoken: stream ? () => res.headersSent === true : null
+        spoken: stream ? () => res.headersSent === true : null,
+        // Since Qwen2API-0mj (2026-11-30): a request whose pictures were uploaded from an account's page is
+        // served by that account and no other, so the daily-limit notice is not asked again for it.
+        pinned: () => Boolean(req.upload_account)
     })
     // Whether the attempt being answered warned the client of a context it had to cut
     // (utils/request.js#contextCompacted): the warning is set as the attempt is answered, and taken back
@@ -1429,7 +1467,10 @@ const handleChatCompletion = async (req, res) => {
         // Adjunto de contexto caido con tools: 503 reintentable (gemelo del 529 de
         // anthropic.js). Cualquier otra cosa conserva el 500 de siempre.
         const failure = describeUpstreamFailure(error, 500, 503)
-        if (failure.overloaded || failure.code) {
+        // Since Qwen2API-0mj (2026-11-30): the daily-limit notice comes out of the whole retry as the quota
+        // error it is when there is nothing left to retry with — no other account for the model — and is
+        // answered as the 429 it is, with its Retry-After, not as the mute 500 of an unclassified failure.
+        if (failure.overloaded || failure.code || failure.rateLimited) {
             // Misma forma que produce el traductor compartido para "upstream sobrecargado".
             return writeOpenAIHttpError(res, openAIErrorShape(
                 failure,

@@ -562,6 +562,20 @@ function readAppLine(report, level, message, at) {
         // stream of numbers while the model called code_interpreter. The line says the phase and the name — a
         // client's tool to name, or "unknown" —: one counter for all of them, as of a model with no MODEL_MAP entry.
         bump(report, 'app.functionDeltaDropped')
+    } else if (message.includes('(daily_limit_notice)：账户')) {
+        // qwen answered a request with the daily-limit notice of a model (Qwen2API-0mj; src/utils/upstream-error.js
+        // #noteDailyLimitNotice): the pair "account + model" went out of rotation for an hour. Counted, and no
+        // complaint — the limit is qwen's, and the request was asked again on another account or answered 429.
+        // The account on the line goes nowhere. The retry of a whole answer or of a stream for it is counted with
+        // the others, by its reason (daily_limit_notice); the two lines below are the switches the Anthropic
+        // stream and the agent runtime make inside a turn, where the request is not made from its start.
+        bump(report, 'app.dailyLimitNotice')
+    } else if (message.startsWith('Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)')) {
+        bump(report, 'app.dailyLimitRetry.stream.delivered')
+    } else if (message.startsWith('Anthropic 流式日限额静默重试 (daily_limit_retry)')) {
+        bump(report, 'app.dailyLimitRetry.stream')
+    } else if (/\(daily_limit_retry\); retrying with a different healthy account$/.test(message)) {
+        bump(report, 'app.dailyLimitRetry.agent')
     } else if (level === 'ERROR' || level === 'WARN') {
         bump(report, `app.unclassified.${level}`)
         // What the message is, without the account in it: a log owes nobody those.

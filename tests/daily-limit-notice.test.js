@@ -14,8 +14,8 @@
 // to the next request of that model. How the notice looks in a stream — one piece or several, with
 // reasoning before it or without — was not seen: both are covered here.
 //
-// After this commit a stream still shows the notice once per hour per exhausted pair; the hold and the
-// silent retry on another account are the next commit.
+// In a stream the text is held back while it is still the start of the notice, so the notice never
+// reaches the client; the retry on another account is tests/daily-limit-retry.test.js.
 //
 // Offline: the accounts are the manager's own, nothing reaches qwen.ai.
 const test = require('node:test')
@@ -446,7 +446,7 @@ describe('/v1/chat/completions without a stream: 429 insufficient_quota where a 
 })
 
 // ===================================================================================
-describe('/v1/chat/completions with a stream: the notice is marked, and the quota’s error frame closes the stream', () => {
+describe('/v1/chat/completions with a stream: the notice is held back, never shown, and the answer is a real 429', () => {
   const run = async (frames, options = {}) => {
     const res = streamRes()
     await handleStreamResponse(res, streamOf(frames), false, false, { model: MAX, messages: MESSAGES },
@@ -459,15 +459,15 @@ describe('/v1/chat/completions with a stream: the notice is marked, and the quot
       assert.equal(pieces.join(''), NOTICE)
       accountManager.accountRotator.reset()
       const res = await run(noticeStream(pieces).frames)
-      const frames = openaiFrames(res.output)
-      const text = frames.map(item => item.choices?.[0]?.delta?.content || '').join('')
-      assert.equal(text.trim(), NOTICE, 'this commit still shows the notice once per hour per exhausted pair')
-      const errors = frames.filter(item => item.error)
-      assert.equal(errors.length, 1)
-      assert.equal(errors[0].error.type, 'insufficient_quota', 'the frame says quota, so a client does not take the notice for an answer')
-      assert.equal(errors[0].error.retry_after, HOUR)
-      assert.match(res.output, /data: \[DONE\]/)
-      assert.equal(res.writableEnded, true)
+      // Nothing was written while the text could still be the notice, so the response was still free:
+      // a real 429, not an error frame inside a 200 that already showed the notice. The message of the
+      // error is the notice — it is what qwen said —; no completion carries it as an answer.
+      assert.equal(openaiFrames(res.output).length, 0, 'held back: no frame of the notice reaches the client')
+      assert.equal(res.statusCode, 429)
+      const error = JSON.parse(res.output).error
+      assert.equal(error.type, 'insufficient_quota', 'the answer says quota, so a client does not take the notice for an answer')
+      assert.equal(String(res.headers['Retry-After']), String(HOUR), 'the header, as with a whole answer')
+      assert.equal(error.message, NOTICE)
       assert.deepEqual(modelsMarked(FIRST.email), [MAX])
     }
   })
@@ -542,7 +542,8 @@ describe('/v1/messages: 429 rate_limit_error where a 200 with the notice was', (
     assert.deepEqual(modelsMarked(FIRST.email), [MAX])
   })
 
-  it('with a stream: the notice goes out as text, then the quota’s event ends it', async () => {
+  it('with a stream: the notice is held back — never shown — and the quota’s event ends it', async () => {
+    // One answer planned: the switch to another account has nothing to switch to, and the error is the way out.
     upstreamPlan = [planned(FIRST, noticeStream().frames)]
     const res = streamRes()
     await handleAnthropicMessages(request(true), res)
@@ -550,7 +551,8 @@ describe('/v1/messages: 429 rate_limit_error where a 200 with the notice was', (
     assert.equal(events[0].event, 'message_start')
     const text = events.filter(item => item.event === 'content_block_delta' && item.data.delta?.type === 'text_delta')
       .map(item => item.data.delta.text).join('')
-    assert.equal(text.trim(), NOTICE, 'this commit still shows the notice once per hour per exhausted pair')
+    assert.equal(text, '', 'held back while it could be the notice: it never reaches the client')
+    assert.equal(events.filter(item => item.event === 'content_block_start').length, 0, 'not a single content block')
     const errors = events.filter(item => item.event === 'error')
     assert.equal(errors.length, 1)
     assert.equal(errors[0].data.error.type, 'rate_limit_error')
