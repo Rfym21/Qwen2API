@@ -123,6 +123,25 @@ console.log('jk9 retries delivered: ' + retryI.length + ' ' + JSON.stringify(tal
 // A stream's own words — not the same inside the words of an answer read whole.
 console.log('6qx stream retries started: ' + retryW.filter(x => /(?<!非)流式整体重试 \(/.test(x.l)).length + ' | delivered: ' + retryI.filter(x => /(?<!非)流式整体重试成功/.test(x.l)).length);
 console.log('  started at: ' + times(retryW) + ' | delivered at: ' + times(retryI));
+// Since Qwen2API-056 (2026-11-30): the daily limit (Qwen2API-0mj). The lines are the counter's
+// (tools/egress-log-watch.js): the recognition of the notice — app.dailyLimitNotice; the rotator's two marks —
+// app.quotaMarked.model, .account; every account out for the model — app.dailyLimitExhausted; and the three ways
+// the request is asked again — the switch inside the Anthropic stream (app.dailyLimitRetry.stream, .stream.delivered),
+// the switch inside an agent's turn (app.dailyLimitRetry.agent), and the request's whole retry made for the notice
+// (app.wholeAnswerRetry.daily_limit_notice, with its delivery). The counter anchors its two marks at the start of
+// the message; here the line carries the logger's prefix before it, so they are anchored at its end only.
+const noticed = A.filter(x => /\(daily_limit_notice\)：账户/.test(x.l));
+const markedModel = A.filter(x => /账户 \S+ 模型 \S+ 额度已耗尽，该模型暂停轮询 \d+ 分钟$/.test(x.l));
+const markedAccount = A.filter(x => /账户 \S+ 额度已耗尽，暂停轮询 \d+ 分钟$/.test(x.l));
+const allOut = A.filter(x => / 的额度在所有可用账户上已用尽，最早 /.test(x.l));
+const limitStream = A.filter(x => x.l.includes('Anthropic 流式日限额静默重试 (daily_limit_retry)'));
+const limitStreamOk = A.filter(x => x.l.includes('Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)'));
+const limitAgent = A.filter(x => /\(daily_limit_retry\); retrying with a different healthy account$/.test(x.l));
+const limitWhole = retryW.filter(x => /整体重试 \(原因: daily_limit_notice\)$/.test(x.l));
+const limitWholeOk = retryI.filter(x => /整体重试成功 \(原因: daily_limit_notice\)$/.test(x.l));
+console.log('daily limit: noticed ' + noticed.length + ' | every account out for the model: ' + allOut.length + ' | marked: a model ' + markedModel.length + ', an account ' + markedAccount.length +
+  ' | asked again: in the Anthropic stream ' + limitStream.length + ' (delivered ' + limitStreamOk.length + '), in an agent\'s turn ' + limitAgent.length + ', the request\'s whole retry ' + limitWhole.length + ' (delivered ' + limitWholeOk.length + ')');
+console.log('  noticed at: ' + times(noticed) + ' | every account out at: ' + times(allOut) + ' | a model marked at: ' + times(markedModel) + ' | an account marked at: ' + times(markedAccount));
 const errs = A.filter(x => /\[ERROR\]/.test(x.l));
 const warns = A.filter(x => /\[WARN\]/.test(x.l));
 console.log('ERROR lines: ' + errs.length + ' | WARN lines: ' + warns.length);

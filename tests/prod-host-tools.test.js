@@ -83,6 +83,40 @@ test('hour-stats.js and count.js read a directory that has the masked copies onl
     assert.match(usage.stderr, /usage: node count\.js <log dir>/)
 })
 
+// Since Qwen2API-056 (2026-11-30): hour-stats.js has a line of the daily limit (Qwen2API-0mj), read by the counter's
+// patterns — the notice, the rotator's two marks, every account out for the model, and the three ways the request is
+// asked again. What the app logs is as tests/egress-log-watch.test.js has it.
+
+test('hour-stats.js: the daily limit line counts the notice, the rotator\'s two marks apart, every account out, and the three ways of asking again — with their times', t => {
+    const dir = scratch(t)
+    const at = (second, level, module, message) => `2026-11-30 10:${String(Math.floor(second / 60)).padStart(2, '0')}:${String(second % 60).padStart(2, '0')} [${level}] [${module}] ${message}`
+    fs.writeFileSync(path.join(dir, 'worker.masked.log'), '2026-11-30T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(dir, 'app.masked.log'), [
+        at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求'),
+        at(10, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 one@example.invalid 的模型 qwen3.8-max 今日额度已用尽，该模型暂停轮询 60 分钟'),
+        at(10, 'WARN', 'ACCOUNT', '⚠️ 账户 one@example.invalid 模型 qwen3.8-max 额度已耗尽，该模型暂停轮询 60 分钟'),
+        // The request asked again as a whole answer: begun for the notice, and delivered.
+        at(10, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        at(12, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)'),
+        at(30, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 two@example.invalid 的模型 qwen3.7-plus 今日额度已用尽，该模型暂停轮询 60 分钟'),
+        at(30, 'WARN', 'ANTHROPIC', '⚠️ Anthropic 流式日限额静默重试 (daily_limit_retry)：换一个该模型可用的账户重发本轮'),
+        at(33, 'INFO', 'ANTHROPIC', '📝 Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)：另一账户答复了本轮，客户端未见限额通知'),
+        at(45, 'WARN', 'ACCOUNT', '⚠️ 账户 three@example.invalid 额度已耗尽，暂停轮询 60 分钟'),
+        at(50, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: insufficient_quota (daily_limit_retry); retrying with a different healthy account'),
+        at(60, 'WARN', 'REQUEST', '⚠️ 模型 qwen3.8-max 的额度在所有可用账户上已用尽，最早 3599 秒后恢复'),
+        // A whole retry of another reason: not the notice's.
+        at(70, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: upstream_5xx, 502)')
+    ].join('\n') + '\n')
+    const stats = run('hour-stats.js', [dir])
+    assert.match(stats, /daily limit: noticed 2 \| every account out for the model: 1 \| marked: a model 1, an account 1 \| asked again: in the Anthropic stream 1 \(delivered 1\), in an agent's turn 1, the request's whole retry 1 \(delivered 1\)\n/)
+    assert.match(stats, / {2}noticed at: 10:00:10 10:00:30 \| every account out at: 10:01:00 \| a model marked at: 10:00:10 \| an account marked at: 10:00:45\n/)
+    // Nothing of the limit in the logs: the line is there and says zero — a window without it is told from a tool that does not look.
+    const quiet = scratch(t)
+    fs.writeFileSync(path.join(quiet, 'worker.masked.log'), '2026-11-30T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(quiet, 'app.masked.log'), `${at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求')}\n`)
+    assert.match(run('hour-stats.js', [quiet]), /daily limit: noticed 0 \| every account out for the model: 0 \| marked: a model 0, an account 0 \| asked again: in the Anthropic stream 0 \(delivered 0\), in an agent's turn 0, the request's whole retry 0 \(delivered 0\)\n {2}noticed at: {2}\| every account out at: {2}\| a model marked at: {2}\| an account marked at: \n/)
+})
+
 // Qwen2API-9gu, item 6 (2026-11-28): the start record of cpu-watch.js told the number of processors under the name
 // `hz`, which is a tick rate. It is `cpus` now. The script reads /proc, so it does not run outside Linux: the
 // record is taken out of the file and made as the script makes it.
