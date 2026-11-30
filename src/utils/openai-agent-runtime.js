@@ -12,7 +12,7 @@ const { mergeUpstreamUsage } = require('./precise-tokenizer.js')
 const { createUpstreamDeltaNormalizer, createClientToolNamePredicate } = require('./chat-helpers.js')
 const {
   assertNoUpstreamFailure, UpstreamResponseError, isRateLimitError, isWafChallengeError,
-  openAIErrorShape, unclassifiedFailure, upstreamModelOf
+  openAIErrorShape, unclassifiedFailure, upstreamModelOf, assertAnswerIsNotDailyLimitNotice
 } = require('./upstream-error.js')
 const { recordFailedAccount, createAccountReplayBody } = require('./agent-account-failover.js')
 const {
@@ -805,6 +805,13 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
         ...deliveryCallbacks,
         attempt_number: attemptNumber
       })
+      // Since Qwen2API-0mj (2026-11-30): an attempt whose answer is qwen's daily-limit notice is the
+      // limit, not an answer — read here, where the attempt is whole and `deliveredOutput` (below) says
+      // whether the client saw any of it. The error is a quota's, so the catch does with it what it
+      // does with a quota: marks the pair "account + model", and switches accounts while nothing was delivered.
+      assertAnswerIsNotDailyLimitNotice(
+        attempt.rawAnswer, attempt.reasoning, currentAccount, upstreamModelOf(retryBaseBody)
+      )
     } catch (error) {
       if (!(error instanceof UpstreamResponseError)) throw error
       // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.

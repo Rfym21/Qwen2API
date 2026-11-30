@@ -72,6 +72,7 @@ const {
   noteRateLimitedAccount,
   unclassifiedFailure,
   upstreamModelOf,
+  assertAnswerIsNotDailyLimitNotice,
   RATE_LIMIT_ANTHROPIC_TYPE,
   UpstreamResponseError
 } = require('../utils/upstream-error.js');
@@ -1793,6 +1794,13 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     // 缓冲区里可能压着一个最终没能凑成标签的前缀，它是正文，必须放出来。
     emitTextDelta(agentTagStripper.flush());
 
+    // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not an
+    // answer — read with the round over and its text whole. The pair "account + model" is put out of
+    // rotation; the error goes out to the catch of the handler, which closes the stream with the quota's event.
+    assertAnswerIsNotDailyLimitNotice(
+      attemptVisibleText, attemptThinkText, ctx.currentAccount, upstreamModelOf(requestBody)
+    );
+
     if (nativeToolAccumulator) {
       // 回合结束（EOF / [DONE] / 早停）：打开中的原生调用按 round_end 关闭并排出（截断的
       // 记 truncated_native_call，不发射）；然后 finalize() 单发结算 OpenAI 形状的
@@ -2296,6 +2304,12 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
     });
   }
 
+  // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not an
+  // answer — the pair "account + model" is put out of rotation, and the catch of the handler answers 429.
+  assertAnswerIsNotDailyLimitNotice(
+    answerContent, attemptThinkingContent, ctx.currentAccount, upstreamModelOf(requestBody)
+  );
+
   if (webSearchInfo) {
     const config = require('../config/index.js');
     try {
@@ -2540,6 +2554,11 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       break;
     }
     const retried = answerContent.slice(before.length);
+    // Since Qwen2API-0mj (2026-11-30): a correcting round that ran into the daily-limit notice is the
+    // limit, not a round — as the first one is, above.
+    assertAnswerIsNotDailyLimitNotice(
+      retried, attemptThinkingContent, retryResp.currentAccount || ctx.currentAccount, upstreamModelOf(requestBody)
+    );
     const parsedRetry = textRunaway?.cutRule()
       ? settledStreamedRound()
       : parseToolCallsFromText(retried, { allowedToolNames, toolSchemas });

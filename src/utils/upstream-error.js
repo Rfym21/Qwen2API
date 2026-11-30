@@ -135,8 +135,11 @@ const RATE_LIMIT_OPENAI_TYPE = 'insufficient_quota';
  * Respaldo por texto: el paquete no siempre trae `data.code`, y el mensaje ingles es el
  * que el usuario vio en su propio transcript. No cubre el "被挤爆啦" del WAF ni el
  * "internal error" de Bad_Request — esos NO son cuota y siguen su propio camino.
+ * Since Qwen2API-0mj (2026-11-30) the words of the daily-limit notice are here too: in an
+ * ERROR they are the limit by themselves. In an answer they are not — there the whole of
+ * the answer has to be the notice (isDailyLimitNotice).
  */
-const RATE_LIMIT_MESSAGE_RE = /upper limit for today|reached the upper limit|已达上限|次数已达上限/i;
+const RATE_LIMIT_MESSAGE_RE = /upper limit for today|reached the upper limit|已达上限|次数已达上限|reached today's \S+ limit|switch to another model above to continue/i;
 
 /**
  * ¿Este fallo de upstream es la cuota diaria agotada?
@@ -331,6 +334,106 @@ const openAIErrorShape = (failure, message, fallbackCode = 'upstream_error') => 
   else if (failure.overloaded) shape.type = 'server_error';
   if (failure.retryAfter !== null) shape.retry_after = failure.retryAfter;
   return shape;
+};
+
+/**
+ * The day's limit of a MODEL as qwen announces it — in an answer that is no error at all (Qwen2API-0mj).
+ *
+ * Caught live on prod, 30.11.2026 11:20:43 UTC, without a stream: a request of qwen3.6-plus (qwen3.8-max
+ * by the map) that asked for "pong" got HTTP 200, `finish_reason: "stop"`, and this text as
+ * `message.content`. Nothing in it says failure — assertNoUpstreamFailure reads a frame with `choices`
+ * as a good answer — so the account stayed in rotation, and every request the rotator gave it for that
+ * model got the notice instead of an answer.
+ *
+ * The limit, and nothing else: only an answer that IS this text, whole — whitespace at the edges aside
+ * — counts. One that carries it inside (a quote the user asked for) is an answer. The same form with
+ * another model's name was never seen; it is not recognized.
+ */
+const DAILY_LIMIT_NOTICE = "You've reached today's Qwen3.8-Max limit. Upgrade your membership or switch to another model above to continue.";
+const isDailyLimitNotice = (text) => typeof text === 'string' && text.trim() === DAILY_LIMIT_NOTICE;
+
+/**
+ * Whether an answer, read whole, is the notice: by its text — or, when it has no text at all, by its
+ * reasoning. The notice was only ever seen as text; an answer that is nothing but the notice in either
+ * channel is the same wall.
+ * @param {unknown} answer - The text of the answer, as the client would get it
+ * @param {unknown} [reasoning] - The reasoning of the same answer
+ * @returns {boolean}
+ */
+const isDailyLimitNoticeAnswer = (answer, reasoning = '') =>
+  isDailyLimitNotice(answer) || (!(typeof answer === 'string' && answer.trim()) && isDailyLimitNotice(reasoning));
+
+/**
+ * How long the pair "account + model" stays out of rotation after the notice, in seconds. The owner's
+ * decision of 30.11 (Qwen2API-0mj): an hour, not until midnight. It is also the Retry-After of the 429
+ * the client gets when there is nothing left to retry with — the service's own hour, the same one the
+ * mark is written for, not a wait invented for the header.
+ */
+const DAILY_LIMIT_COOLDOWN_SECONDS = 60 * 60;
+
+/**
+ * The error the notice becomes once it is read off an answer, so that every catch that already knows
+ * the quota — a 429 `insufficient_quota` / `rate_limit_error` with its Retry-After, the account out of
+ * rotation, the agent's switch to another account — knows this one too. The message is the notice
+ * itself: it is what qwen said.
+ */
+class DailyLimitNoticeError extends UpstreamResponseError {
+  constructor() {
+    super(DAILY_LIMIT_NOTICE, RATE_LIMIT_CODE, { waitHours: DAILY_LIMIT_COOLDOWN_SECONDS / 3600 });
+    this.name = 'DailyLimitNoticeError';
+    this.dailyLimitNotice = true;
+  }
+}
+
+/** What the log line of a recognition is found by. */
+const DAILY_LIMIT_NOTICE_LOG = 'daily_limit_notice';
+
+/**
+ * An answer turned out to be the daily-limit notice: the pair "account + model" goes out of rotation
+ * for DAILY_LIMIT_COOLDOWN_SECONDS, one line is left in the log under a name that does not change
+ * (DAILY_LIMIT_NOTICE_LOG), and the error is given back to be thrown. The error names the account that
+ * gave the answer (failedAccountEmail, the field recordFailedAccount sets) and says the failure was
+ * recorded: a catch that answers it attributes it to THAT account — not to the one the request began
+ * on, which matters when the answer came from a round of the handler's own, on another account.
+ *
+ * The require is perezoso, as in noteRateLimitedAccount: account.js starts timers as it loads.
+ * @param {{email?: string}|null} [account] - The account that gave the answer
+ * @param {string|null} [model] - The upstream model of the request (upstreamModelOf)
+ * @returns {DailyLimitNoticeError}
+ */
+const noteDailyLimitNotice = (account, model = null) => {
+  const email = account?.email || null;
+  logger().warn(
+    `Qwen 日限额通知 (${DAILY_LIMIT_NOTICE_LOG})：账户 ${email || 'unknown'} 的模型 ${model || '*'} 今日额度已用尽，` +
+    `该模型暂停轮询 ${Math.round(DAILY_LIMIT_COOLDOWN_SECONDS / 60)} 分钟`,
+    'UPSTREAM'
+  );
+  const error = new DailyLimitNoticeError();
+  if (!email) return error;
+  error.failedAccountEmail = email;
+  try {
+    require('./account.js').recordAccountQuotaExhausted(email, DAILY_LIMIT_COOLDOWN_SECONDS, model);
+    error.accountFailureRecorded = true;
+  } catch (_) {
+    // Marcar la cuenta es contabilidad interna: no puede tumbar la respuesta al cliente.
+  }
+  return error;
+};
+
+/**
+ * Throws when an answer read whole is the notice (isDailyLimitNoticeAnswer); does nothing otherwise.
+ * Called where the answer is assembled on each of the three roads — chat.js, anthropic.js and the agent
+ * runtime — so that the recognition is made in one place and nowhere else.
+ * @param {unknown} answer - The text of the answer
+ * @param {unknown} [reasoning] - The reasoning of the same answer
+ * @param {{email?: string}|null} [account] - The account that gave it
+ * @param {string|null} [model] - The upstream model of the request (upstreamModelOf)
+ * @returns {void}
+ * @throws {DailyLimitNoticeError}
+ */
+const assertAnswerIsNotDailyLimitNotice = (answer, reasoning, account, model = null) => {
+  if (!isDailyLimitNoticeAnswer(answer, reasoning)) return;
+  throw noteDailyLimitNotice(account, model);
 };
 
 /**
@@ -582,6 +685,15 @@ module.exports = {
   openAIErrorShape,
   noteRateLimitedAccount,
   upstreamModelOf,
+  // The daily-limit notice answered as a normal 200 (Qwen2API-0mj)
+  DAILY_LIMIT_NOTICE,
+  DAILY_LIMIT_COOLDOWN_SECONDS,
+  DAILY_LIMIT_NOTICE_LOG,
+  DailyLimitNoticeError,
+  isDailyLimitNotice,
+  isDailyLimitNoticeAnswer,
+  noteDailyLimitNotice,
+  assertAnswerIsNotDailyLimitNotice,
   ContextExternalizationError,
   isContextAttachmentError,
   RATE_LIMIT_CODE,

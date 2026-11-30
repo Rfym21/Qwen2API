@@ -22,7 +22,8 @@ const {
     noteRateLimitedAccount,
     unclassifiedFailure,
     openAIErrorShape,
-    upstreamModelOf
+    upstreamModelOf,
+    assertAnswerIsNotDailyLimitNotice
 } = require('../utils/upstream-error.js')
 const { runOpenAIAgentTurn } = require('../utils/openai-agent-runtime.js')
 
@@ -644,6 +645,9 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
         let upstreamUsage = null // 上游逐帧累计的 usage（DashScope 命名已归一化；null = 还没报）
         let completionContent = '' // 收集完整的回复内容用于token估算
         let visibleContent = ''
+        // Since Qwen2API-0mj (2026-11-30): the reasoning of the answer, for the daily-limit notice read
+        // when the stream is over — an answer with no text at all is judged by it (isDailyLimitNoticeAnswer).
+        let reasoningText = ''
 
         // 提取prompt文本用于token估算
         let promptText = ''
@@ -753,6 +757,7 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
             delta.phase = normalized.phase
             let content = normalized.content
             completionContent += content
+            if (delta.phase === 'think') reasoningText += content
 
             if (config.legacyReasoningInContent) {
                 // 旧版：推理以 <think>...</think> 包裹并入 content
@@ -829,6 +834,13 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
 
         await pipeUpstream(response)
 
+        // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not
+        // an answer — read here, with the stream over and its text whole. The pair "account + model" is
+        // put out of rotation, and the catch below closes the stream with the error frame of the quota.
+        assertAnswerIsNotDailyLimitNotice(
+            visibleContent, reasoningText, options.currentAccount, upstreamModelOf(requestBody)
+        )
+
         // 空回合补偿：只有思考、没有正文时自动重试一次。
         // Con herramientas la peticion no llega aqui — entra por el handler de agente en el
         // despacho de arriba — asi que este camino ya no tiene parser ni acumulador que
@@ -847,6 +859,10 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
                 if (retryResp.status && retryResp.response) {
                     upstreamFinishReason = null
                     await pipeUpstream(retryResp.response)
+                    assertAnswerIsNotDailyLimitNotice(
+                        visibleContent, reasoningText,
+                        retryResp.currentAccount || options.currentAccount, upstreamModelOf(requestBody)
+                    )
                 }
             } catch (e) {
                 // The client went away and the upstream was closed for it: nothing failed.
@@ -931,7 +947,10 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
         // upstreamErrorShape (la misma que el modo agente).
         const failure = describeUpstreamFailure(error, 502, 503)
         const shape = upstreamErrorShape(error, '上游流式传输失败', 'upstream_stream_error')
-        noteRateLimitedAccount(error, options.currentAccount, upstreamModelOf(requestBody))
+        // An error that names the account it came from is attributed to that one (the daily-limit notice
+        // read off a compensating answer, Qwen2API-0mj); the rest to the account of the request.
+        noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount,
+            upstreamModelOf(requestBody))
         if (res.headersSent) {
             if (!res.writableEnded) {
                 writeOpenAIStreamError(
@@ -1111,6 +1130,12 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
             })
         }
 
+        // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not
+        // an answer — the pair "account + model" is put out of rotation, and the catch below answers 429.
+        assertAnswerIsNotDailyLimitNotice(
+            fullContent, fullReasoning, options.currentAccount, upstreamModelOf(requestBody)
+        )
+
         // Sin herramientas no hay protocolo que parsear: lo acumulado es la respuesta tal
         // cual. Las peticiones con tools entran por el handler de agente, en el despacho de
         // arriba, y nunca llegan a esta funcion.
@@ -1141,6 +1166,9 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
                         })
                     }
                     assistantContent = fullContent.slice(before.length)
+                    assertAnswerIsNotDailyLimitNotice(
+                        assistantContent, '', retryResp.currentAccount || options.currentAccount, upstreamModelOf(requestBody)
+                    )
                 }
             } catch (e) {
                 // The client went away and the upstream was closed for it: nothing failed.
@@ -1228,7 +1256,10 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
         // the request still has its retry. Every other failure is answered here, as before.
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('非流式聊天处理错误', 'CHAT', '', error)
-        noteRateLimitedAccount(error, options.currentAccount, upstreamModelOf(requestBody))
+        // An error that names the account it came from is attributed to that one (the daily-limit notice
+        // read off a compensating answer, Qwen2API-0mj); the rest to the account of the request.
+        noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount,
+            upstreamModelOf(requestBody))
         if (!res.headersSent) writeOpenAIHttpError(res, upstreamErrorShape(error, '上游响应处理失败'))
     }
 }
