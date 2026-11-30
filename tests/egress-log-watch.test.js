@@ -467,7 +467,9 @@ test('the shapes it reads are the shapes the code prints', () => {
         // Since Qwen2API-jk9 (2026-11-27): the two lines of a whole answer asked for once more; since
         // Qwen2API-6qx (2026-11-29) a stream's own words on them.
         [read('src/utils/whole-answer-retry.js'), 'logger.warn(`${begunLine} (原因: ${reason})`, \'REQUEST\')'],
-        [read('src/utils/whole-answer-retry.js'), 'logger.info(`${deliveredLine} (原因: ${reason})`, \'REQUEST\')'],
+        [read('src/utils/whole-answer-retry.js'), 'logger.info(`${deliveredLine} (原因: ${reason}${switches})`, \'REQUEST\')'],
+        // Since Qwen2API-jy9 (2026-11-30): the delivered line of a request switched for the notice says how many.
+        [read('src/utils/whole-answer-retry.js'), "`, ${noticeSwitches} switch${noticeSwitches === 1 ? '' : 'es'}`"],
         [read('src/utils/whole-answer-retry.js'), "whole: ['非流式整体重试', '非流式整体重试成功'],"],
         [read('src/utils/whole-answer-retry.js'), "streamed: ['流式整体重试', '流式整体重试成功']"],
         // Since Qwen2API-0mj (2026-11-30): the daily-limit notice — its line, the reason of the retry made for
@@ -652,7 +654,7 @@ test('the daily-limit notice is counted — seen, and switched away from inside 
         appLine(2, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 two@example.invalid 的模型 qwen3.7-plus 今日额度已用尽，该模型暂停轮询 60 分钟'),
         appLine(2, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: insufficient_quota (daily_limit_retry); retrying with a different healthy account'),
         appLine(2, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
-        appLine(2, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)'),
+        appLine(2, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice, 1 switch)'),
         // What the rotator says as it marks, and what the request module says when no account is left for the model.
         appLine(1, 'WARN', 'ACCOUNT', '⚠️ 账户 one@example.invalid 模型 qwen3.8-max 额度已耗尽，该模型暂停轮询 60 分钟'),
         appLine(2, 'WARN', 'ACCOUNT', '⚠️ 账户 two@example.invalid 额度已耗尽，暂停轮询 60 分钟'),
@@ -668,11 +670,39 @@ test('the daily-limit notice is counted — seen, and switched away from inside 
     assert.equal(report.counts.get('app.dailyLimitRetry.agent'), 1)
     assert.equal(report.counts.get('app.wholeAnswerRetry.daily_limit_notice'), 1)
     assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 1)
+    assert.equal(report.counts.get('app.dailyLimitRetry.delivered'), 1, 'delivered after the notice, on the road of the whole answer')
+    assert.equal(report.counts.get('app.dailyLimitRetry.switches'), 1)
+    assert.equal(report.counts.get('app.dailyLimitRetry.multi'), undefined, 'one switch is not more than one')
     assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
     assert.equal(report.counts.get('app.unclassified.INFO'), undefined)
     assert.equal(report.unknown.size, 0)
     assert.doesNotMatch(JSON.stringify([...report.unknown.keys()]), /example\.invalid/)
     assert.deepEqual(watch.complaints(report), [])
+})
+
+test('a request switched more than once for the daily-limit notice is told from its delivered line (Qwen2API-jy9)', () => {
+    // The ordinary road says each switch as it begins, and its delivered line says how many there were
+    // (src/utils/whole-answer-retry.js): the request was asked again while another account was left for the model.
+    const report = watch.summarize([
+        appLine(1, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(1, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(1, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(1, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice, 3 switches)'),
+        appLine(2, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: daily_limit_notice)'),
+        appLine(2, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: daily_limit_notice)'),
+        appLine(2, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: daily_limit_notice, 2 switches)'),
+        appLine(3, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(3, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice, 1 switch)')
+    ])
+    assert.equal(report.counts.get('app.wholeAnswerRetry.daily_limit_notice'), 6, 'every switch that began')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 3)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream'), 2)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream.delivered'), 1)
+    assert.equal(report.counts.get('app.dailyLimitRetry.delivered'), 3, 'the three that were delivered after the notice')
+    assert.equal(report.counts.get('app.dailyLimitRetry.switches'), 6, 'the switches they took, in all')
+    assert.equal(report.counts.get('app.dailyLimitRetry.multi'), 2, 'two of the three needed more than one')
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    assert.equal(report.counts.get('app.unclassified.INFO'), undefined)
 })
 
 test('a retry that was not delivered is not told from the lines alone — what ended it is, where it always was (Qwen2API-jk9)', () => {

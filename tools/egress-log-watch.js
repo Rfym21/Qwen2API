@@ -36,7 +36,13 @@
  * with a stream while nothing of it was written (Qwen2API-6qx, 2026-11-29) —
  * `app.wholeAnswerRetry`, by why —, and its answer is delivered —
  * `app.wholeAnswerRetry.delivered`. A stream's retries are counted on their
- * own as well: `app.wholeAnswerRetry.stream`, `.stream.delivered`. They are a
+ * own as well: `app.wholeAnswerRetry.stream`, `.stream.delivered`. Of the
+ * daily-limit notice (Qwen2API-0mj, 2026-11-30), asked again while another
+ * account is left for the model (Qwen2API-jy9): the requests delivered after
+ * it on this road — `app.dailyLimitRetry.delivered` —, the switches they took
+ * in all — `app.dailyLimitRetry.switches` —, and the ones among them that took
+ * more than one — `app.dailyLimitRetry.multi`; the stream's and the turn's own
+ * switches were always `app.dailyLimitRetry.stream` and `.agent`. They are a
  * symptom, not a verdict: what
  * broke is said by the lines that already make the verdict (a stream that
  * ended with an error, an answer that failed under the application), and a
@@ -589,6 +595,18 @@ function readAppLine(report, level, message, at) {
             report.taken.set(line, (report.taken.get(line) || 0) + 1)
             report.takenOpen++
         }
+    } else if ((found = /^(非流式|流式)整体重试成功 \(原因: daily_limit_notice, (\d+) switch(?:es)?\)$/.exec(message))) {
+        // ...and the answer reached the client, after as many switches for the daily-limit notice as the line
+        // says (Qwen2API-jy9, 2026-11-30; src/utils/whole-answer-retry.js): the request was asked again while
+        // another account was left for the model. Counted with the notice's other switches, by road
+        // (app.dailyLimitRetry.*): the requests of this road that were delivered after the notice, the
+        // switches they took in all, and the ones among them that needed more than one — which is what one
+        // switch did not mend.
+        bump(report, 'app.wholeAnswerRetry.delivered')
+        bump(report, 'app.dailyLimitRetry.delivered')
+        bump(report, 'app.dailyLimitRetry.switches', Number(found[2]))
+        if (Number(found[2]) > 1) bump(report, 'app.dailyLimitRetry.multi')
+        if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream.delivered')
     } else if ((found = /^(非流式|流式)整体重试成功 \(原因: ([a-z_0-9]+)(?:, .*)?\)$/.exec(message))) {
         // ...and the retried answer reached the client.
         bump(report, 'app.wholeAnswerRetry.delivered')

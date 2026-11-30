@@ -227,6 +227,10 @@ const isContextAttachmentError = (error) => String(error?.code || '') === CONTEX
  * @returns {number|null} Segundos enteros, o null si no hay dato real
  */
 const rateLimitRetryAfterSeconds = (error) => {
+  // Since Qwen2API-jy9 (2026-11-30): the wait said in seconds outright — the notice's error carries the wait of
+  // the soonest mark of the model when no account is left to switch to (withQuotaWait).
+  const seconds = Number(error?.details?.retryAfterSeconds);
+  if (Number.isInteger(seconds) && seconds > 0) return seconds;
   const hours = Number(error?.details?.waitHours);
   if (Number.isFinite(hours) && hours > 0) return Math.ceil(hours * 3600);
   // Canal HTTP: un 429 puede traer la espera como cabecera. Solo segundos — una fecha HTTP
@@ -368,7 +372,8 @@ const isDailyLimitNoticeAnswer = (answer, reasoning = '') =>
  * How long the pair "account + model" stays out of rotation after the notice, in seconds. The owner's
  * decision of 30.11 (Qwen2API-0mj): an hour, not until midnight. It is also the Retry-After of the 429
  * the client gets when there is nothing left to retry with — the service's own hour, the same one the
- * mark is written for, not a wait invented for the header.
+ * mark is written for, not a wait invented for the header. Since Qwen2API-jy9 (2026-11-30) the 429 at
+ * the end of the switches says the wait of the soonest mark where it is known (withQuotaWait below).
  */
 const DAILY_LIMIT_COOLDOWN_SECONDS = 60 * 60;
 
@@ -386,6 +391,30 @@ class DailyLimitNoticeError extends UpstreamResponseError {
     this.dailyLimitNotice = true;
   }
 }
+
+/**
+ * Since Qwen2API-jy9 (2026-11-30): the notice's error with the wait of the soonest mark of the model on it.
+ *
+ * A request is switched from account to account while one is left for the model (utils/whole-answer-retry.js);
+ * on the last, the 429 goes back to the client. The notice's own hour is not what is left then: the marks were
+ * written by other requests over the past hour, and the first of them may end in minutes. What is left is what
+ * the request module says when it refuses a request for want of an account (request.js#sendChatRequest, on
+ * account.js#quotaWaitMsFor) — the 429 of the quota with the wait of the soonest mark —, and the two handlers
+ * that switch inside their own stream and turn say the same through this.
+ *
+ * The error is given back as it is when the failure says no wait: refused for another reason, or with accounts
+ * still unmarked for the model (anthropic.js#handleAnthropicStream, openai-agent-runtime.js#runOpenAIAgentTurn).
+ * What else stands on the error stays — the failure was recorded, the account it was.
+ * @param {DailyLimitNoticeError} error - The notice's error, as noteDailyLimitNotice made it
+ * @param {{rateLimited?: boolean, retryAfter?: number|null}|null} [failure] - The verdict of the quota with its wait, in the shape the request module refuses with
+ * @returns {DailyLimitNoticeError} The same error, with the wait on it where there is one
+ */
+const withQuotaWait = (error, failure = null) => {
+  const seconds = failure?.rateLimited === true ? Number(failure.retryAfter) : NaN;
+  if (!(Number.isInteger(seconds) && seconds > 0)) return error;
+  error.details = { ...error.details, retryAfterSeconds: seconds };
+  return error;
+};
 
 /** What the log lines are found by: a recognition, and the retry it is followed by where there is one. */
 const DAILY_LIMIT_NOTICE_LOG = 'daily_limit_notice';
@@ -763,6 +792,7 @@ module.exports = {
   isDailyLimitNoticeAnswer,
   noteDailyLimitNotice,
   assertAnswerIsNotDailyLimitNotice,
+  withQuotaWait,
   ContextExternalizationError,
   isContextAttachmentError,
   RATE_LIMIT_CODE,

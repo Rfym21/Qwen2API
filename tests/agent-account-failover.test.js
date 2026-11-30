@@ -13,7 +13,8 @@ const accountManager = require('../src/utils/account')
 const AccountRotator = require('../src/utils/account-rotator')
 const { runOpenAIAgentTurn } = require('../src/utils/openai-agent-runtime')
 const { createAccountReplayBody } = require('../src/utils/agent-account-failover')
-const { assertNoUpstreamFailure, isRateLimitError, isWafChallengeError, resetChatChallengeBreaker } = require('../src/utils/upstream-error')
+const { setWholeAnswerRetryForTests } = require('../src/utils/whole-answer-retry')
+const { assertNoUpstreamFailure, isRateLimitError, isWafChallengeError, resetChatChallengeBreaker, describeUpstreamFailure } = require('../src/utils/upstream-error')
 const { handleStreamResponse, handleNonStreamResponse } = require('../src/controllers/chat')
 
 const accounts = ['first', 'second', 'third'].map(name => ({ email: `${name}@example.invalid`, token: `${name}-test-token` }))
@@ -298,4 +299,68 @@ test('controller reports exhausted pool with 429 and does not double-mark the or
   assert.equal(response.statusCode, 429)
   assert.deepEqual(recorded, accounts.slice(0, 2).map(account => account.email))
   assert.equal(JSON.parse(response.output).error.type, 'insufficient_quota')
+})
+
+// The daily-limit notice — qwen's answer that is the limit, in a normal 200 (Qwen2API-0mj) — gets the turn a
+// switch to another account while one is left for the model, under a ceiling and by the age of the request
+// (Qwen2API-jy9). Asked here of the runtime on its own, with no retry of a controller: it keeps its own count.
+const NOTICE = "You've reached today's Qwen3.8-Max limit. Upgrade your membership or switch to another model above to continue."
+const noticeStream = () => Readable.from([
+  answerFrame(NOTICE),
+  frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+  'data: [DONE]\n\n'
+])
+
+test('the daily-limit notice is switched while another account is left for the model, and is no attempt of the model’s', async () => {
+  const asked = []
+  const result = await runOpenAIAgentTurn(noticeStream(), options({
+    agent_turn_max_attempts: 2,
+    sendChatRequest: async (body, requestOptions) => {
+      asked.push(requestOptions.currentAccount.email)
+      return { status: true, response: asked.length === 1 ? noticeStream() : finishedStream(), currentAccount: requestOptions.currentAccount }
+    }
+  }))
+  assert.equal(result.ok, true)
+  assert.equal(result.attempts, 1, 'the round that replaced the notice is the first attempt: the notice was none')
+  assert.deepEqual(asked, [accounts[1].email, accounts[2].email])
+  assert.equal(result.currentAccount.email, accounts[2].email)
+  assert.equal(result.attempt.visibleText, 'OK')
+  const rotator = accountManager.accountRotator
+  for (const account of accounts.slice(0, 2)) {
+    assert.deepEqual([...rotator.quotaCooldownUntil.get(account.email).keys()], ['qwen-test'])
+  }
+  assert.equal(rotator.quotaCooldownUntil.has(accounts[2].email), false)
+})
+
+test('the daily-limit notice with nobody left to switch to: the 429 of the quota, with the wait of the soonest mark', async () => {
+  // The third account was put out of the model ten minutes ago by another request.
+  accountManager.accountRotator.recordQuotaExhausted(accounts[2].email, 600, 'qwen-test')
+  const asked = []
+  await assert.rejects(runOpenAIAgentTurn(noticeStream(), options({
+    sendChatRequest: async (body, requestOptions) => {
+      asked.push(requestOptions.currentAccount.email)
+      return { status: true, response: noticeStream(), currentAccount: requestOptions.currentAccount }
+    }
+  })), error => {
+    assert.equal(error.dailyLimitNotice, true)
+    assert.equal(describeUpstreamFailure(error).retryAfter, 600)
+    return true
+  })
+  assert.deepEqual(asked, [accounts[1].email])
+})
+
+test('the daily-limit notice: the runtime keeps to the ceiling of the request’s switches, with no controller behind it', async () => {
+  setWholeAnswerRetryForTests({ switchesMax: 1 })
+  try {
+    const asked = []
+    await assert.rejects(runOpenAIAgentTurn(noticeStream(), options({
+      sendChatRequest: async (body, requestOptions) => {
+        asked.push(requestOptions.currentAccount.email)
+        return { status: true, response: noticeStream(), currentAccount: requestOptions.currentAccount }
+      }
+    })), error => error.dailyLimitNotice === true)
+    assert.deepEqual(asked, [accounts[1].email], 'one switch; the notice on the second account is the 429')
+  } finally {
+    setWholeAnswerRetryForTests()
+  }
 })

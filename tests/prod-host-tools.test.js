@@ -70,13 +70,21 @@ test('hour-stats.js and count.js read a directory that has the masked copies onl
         '2026-11-28 10:00:03 [INFO] [REQUEST] 📝 非流式整体重试成功 (原因: chats_new_timeout)',
         '2026-11-28 10:00:04 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: upstream_5xx, 502)',
         '2026-11-28 10:00:05 [INFO] [REQUEST] 📝 流式整体重试成功 (原因: upstream_5xx, 502)',
-        '2026-11-28 10:00:06 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: upstream_broke, egress_failed)'
+        '2026-11-28 10:00:06 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: upstream_broke, egress_failed)',
+        // Since Qwen2API-jy9: a request switched for the daily-limit notice as long as another account was left for
+        // the model; the delivered line says how many switches it took.
+        '2026-11-28 10:00:07 [WARN] [REQUEST] ⚠️ 非流式整体重试 (原因: daily_limit_notice)',
+        '2026-11-28 10:00:08 [WARN] [REQUEST] ⚠️ 非流式整体重试 (原因: daily_limit_notice)',
+        '2026-11-28 10:00:09 [INFO] [REQUEST] 📝 非流式整体重试成功 (原因: daily_limit_notice, 2 switches)',
+        '2026-11-28 10:00:10 [WARN] [REQUEST] ⚠️ 流式整体重试 (原因: daily_limit_notice)',
+        '2026-11-28 10:00:11 [INFO] [REQUEST] 📝 流式整体重试成功 (原因: daily_limit_notice, 1 switch)'
     ].join('\n') + '\n')
     const stats = run('hour-stats.js', [dir])
     assert.match(stats, /requests \(发送聊天请求\): 1/)
-    assert.match(stats, /jk9 retries started: 3 /)
-    assert.match(stats, /jk9 retries delivered: 2 /)
-    assert.match(stats, /6qx stream retries started: 2 \| delivered: 1/)
+    assert.match(stats, /jk9 retries started: 6 /)
+    assert.match(stats, /jk9 retries delivered: 4 .*\["daily_limit_notice",2\]/, 'the switches are no part of the reason')
+    assert.match(stats, /6qx stream retries started: 3 \| delivered: 2/)
+    assert.match(stats, /jy9 notice switches of the delivered: 3 over 2 request\(s\) \| more than one switch: 1/)
     assert.match(run('count.js', [dir]), /egress-stream heads all:/)
     const usage = tool('count.js', [])
     assert.equal(usage.status, 2)

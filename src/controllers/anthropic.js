@@ -76,6 +76,7 @@ const {
   createDailyLimitNoticeWatch,
   noteDailyLimitNotice,
   DailyLimitNoticeError,
+  withQuotaWait,
   DAILY_LIMIT_RETRY_LOG,
   RATE_LIMIT_ANTHROPIC_TYPE,
   UpstreamResponseError
@@ -1392,7 +1393,8 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   let acceptUpstreamFrame = null;
   // Since Qwen2API-0mj (2026-11-30): the round's text, held back while it may still be the daily-limit notice.
   let noticeWatch = null;
-  // Whether a round of this stream was switched to another account for the notice — once at most.
+  // Whether a round of this stream was switched to another account for the notice — as many times, since
+  // Qwen2API-jy9 (2026-11-30), as the request had a switch for it; before it, once at most.
   let noticeFailover = false;
 
   const startAttempt = () => {
@@ -1756,6 +1758,11 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   let retriedAfterVisibleText = false;
   let protocolRecoveryRetried = false;
   let failoverRetries = 0;
+  // Since Qwen2API-jy9 (2026-11-30): the switches of the daily-limit notice are under the request's budget —
+  // the ceiling and the age of utils/whole-answer-retry.js — as on the other two roads. The controller's retry
+  // holds the count for the request, its clock started with the request; a caller that brings none — the
+  // handler asked on its own — gets one here, counted from the handler's start.
+  const takeNoticeSwitch = ctx.wholeAnswerRetry?.takeNoticeSwitch || createWholeAnswerRetry({ client }).takeNoticeSwitch;
 
   for (;;) {
     startAttempt();
@@ -1833,20 +1840,23 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     // Since Qwen2API-0mj (2026-11-30): the round's text was held back while it could still be the daily-limit
     // notice. Not the notice: the held text is written and the round goes on as before. The notice: the pair
     // "account + model" is put out of rotation, and — while the client has not been shown a single content
-    // block, so the notice never reached it — the round is made again on another account for this model, once
-    // per stream. Otherwise the error goes out to the catch of the handler, which ends the stream with the
-    // quota's event. The stream stays the client's one: message_start went out once, and pings kept it alive.
+    // block, so the notice never reached it — the round is made again on another account for this model.
+    // Otherwise the error goes out to the catch of the handler, which ends the stream with the quota's event.
+    // The stream stays the client's one: message_start went out once, and pings kept it alive.
     // A round that was the notice is no attempt of the model's, so it is not counted as one: the round that
     // replaces it gets the whole budget of the turn gate.
+    // Since Qwen2API-jy9 (2026-11-30): not once a stream but as long as the request has a switch for the notice
+    // — one per account that gives it, under the ceiling and the budget of the request. The failover of a
+    // mid-stream break keeps its one round for breaks (MID_STREAM_FAILOVER_MAX_RETRIES): a notice is no break,
+    // and the two are no longer counted together.
     const noticeError = settleDailyLimitNotice();
     ensureMessageStart();
     if (noticeError) {
-      // Once a stream: failoverRetries is the counter of every switch this stream made, the notice's included.
-      const canSwitch = blockIndex + 1 === 0 && failoverRetries < MID_STREAM_FAILOVER_MAX_RETRIES &&
-        !res.writableEnded && !res.destroyed && !client?.gone() && !ctx.accountPinned;
+      const canSwitch = blockIndex + 1 === 0 &&
+        !res.writableEnded && !res.destroyed && !client?.gone() && !ctx.accountPinned &&
+        takeNoticeSwitch();
       if (!canSwitch) throw noticeError;
       noticeFailover = true;
-      failoverRetries += 1;
       const failedEmail = ctx.currentAccount?.email || null;
       logger.warn(`Anthropic 流式日限额静默重试 (${DAILY_LIMIT_RETRY_LOG})：换一个该模型可用的账户重发本轮`, 'ANTHROPIC');
       let retryResp = null;
@@ -1863,7 +1873,11 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
         logger.error('Anthropic 流式日限额重试失败', 'ANTHROPIC', '', retryError);
         throw noticeError;
       }
-      if (!retryResp?.status || !retryResp.response) throw noticeError;
+      if (!retryResp?.status || !retryResp.response) {
+        // Since Qwen2API-jy9 (2026-11-30): no account left for the model is what the request module's refusal
+        // says, with the wait of the soonest mark — the 429 says the same (utils/upstream-error.js#withQuotaWait).
+        throw withQuotaWait(noticeError, retryResp?.failure);
+      }
       currentUpstream = retryResp.response;
       // Stats y un 429 posterior se atribuyen a quien sirvio de verdad.
       if (retryResp.currentAccount) ctx.currentAccount = retryResp.currentAccount;
@@ -2958,6 +2972,9 @@ const handleAnthropicMessages = async (req, res) => {
         // Since Qwen2API-0mj (2026-11-30): no other account can serve this request — the stream's switch for the
         // daily-limit notice is not made.
         accountPinned: pinnedAccount !== null,
+        // Since Qwen2API-jy9 (2026-11-30): the request's retry, asked of every switch the stream makes for the
+        // daily-limit notice — whether it has one left, under the ceiling and by the age of the request.
+        wholeAnswerRetry: wholeAnswer,
         upstreamOptions,
         client
       };
