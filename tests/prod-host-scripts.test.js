@@ -293,6 +293,134 @@ test('v2-read.sh reads and sends nothing: count and window ask docker for its li
     fs.rmSync(calls)
     assert.equal(run(['liek']).status, 2)
     assert.deepEqual(asked(), ['ps --format {{.Names}}', 'ps --format {{.Names}}'])
+    // A mode that is not one is told what the modes are — the third of them included.
+    const unknown = spawnSync('bash', [script, 'liek'], { encoding: 'utf8' })
+    assert.match(unknown.stdout, /unknown mode liek — count \| window <since ISO> \[n worker\] \[n app\] \| retry \[since ISO\]/)
+})
+
+// Since Qwen2API-056 (2026-11-30): the third reading mode of v2-read.sh, `retry` — the whole retries begun and
+// delivered, the daily limit, and the refusals that reached the client — taken from the volatile live-6qx.sh of
+// 29.11. As the other two it reads the logs of the two containers and sends nothing; with a time, the logs are asked
+// for since it. What it counts are lines the app and the worker write (src/utils/whole-answer-retry.js,
+// src/utils/upstream-error.js, src/utils/account-rotator.js, src/controllers/anthropic.js, src/utils/request.js,
+// signin-worker/server.js).
+
+test('v2-read.sh retry reads the logs of both containers — since the time where one is given — and sends nothing: retries, the daily limit and refusals are counted off the lines the app and the worker write, masked', { skip: bashHere ? false : 'no bash here to run it' }, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen2api-retry-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const here = name => path.join(dir, name).replace(/\\/g, '/')
+    const lines = read('tools/prod-host/v2-read.sh').split('\n')
+    const anchor = 'set -u'
+    assert.equal(lines.filter(line => line === anchor).length, 1, `one line «${anchor}» in v2-read.sh`)
+    const stack = 'm04skwsg8kck8ckwkc04ssss'
+    const names = [`qwen2api-${stack}-abc123`, `signin-worker-${stack}-abc123`, `dnsproxy-${stack}-abc123`]
+    const [app, worker] = names
+    const calls = here('calls')
+    // What the two containers wrote, as the logger prints it on the console. The app's log has its colors.
+    const appLine = (second, level, module, message) => `2026-11-30 10:${String(Math.floor(second / 60)).padStart(2, '0')}:${String(second % 60).padStart(2, '0')} [${level}] [${module}] ${message}`
+    const appLog = [
+        appLine(0, 'INFO', 'REQUEST', '🌐 发送聊天请求'),
+        // A 5xx on the head of completions, taken by the whole retry and delivered (src/utils/request.js).
+        appLine(1, 'ERROR', 'REQUEST', '❌ 发送聊天请求失败'), 'Request failed with status code 502',
+        appLine(1, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: upstream_5xx, 502)'),
+        appLine(5, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: upstream_5xx, 502)'),
+        appLine(60, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: chats_new_timeout)'),
+        appLine(64, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: chats_new_timeout)'),
+        // The daily limit (Qwen2API-0mj): the notice, the rotator's two marks, every account out, and the three ways
+        // the request is asked again — of the whole retry every switch is a begun line, and the delivered line says
+        // how many there were (Qwen2API-jy9).
+        appLine(120, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 ab@example.com 的模型 qwen3.8-max 今日额度已用尽，该模型暂停轮询 60 分钟'),
+        appLine(120, 'WARN', 'ACCOUNT', '⚠️ 账户 ab@example.com 模型 qwen3.8-max 额度已耗尽，该模型暂停轮询 60 分钟'),
+        appLine(180, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(181, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
+        appLine(182, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice, 2 switches)'),
+        // And as the logs have it from before Qwen2API-jy9: one switch, and a delivered line that does not say.
+        appLine(185, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: daily_limit_notice)'),
+        appLine(186, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: daily_limit_notice)'),
+        appLine(240, 'WARN', 'ANTHROPIC', '⚠️ Anthropic 流式日限额静默重试 (daily_limit_retry)：换一个该模型可用的账户重发本轮'),
+        appLine(243, 'INFO', 'ANTHROPIC', '📝 Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)：另一账户答复了本轮，客户端未见限额通知'),
+        appLine(300, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: insufficient_quota (daily_limit_retry); retrying with a different healthy account'),
+        appLine(360, 'WARN', 'ACCOUNT', '⚠️ 账户 cd@example.com 额度已耗尽，暂停轮询 60 分钟'),
+        appLine(420, 'WARN', 'REQUEST', '⚠️ 模型 qwen3.8-max 的额度在所有可用账户上已用尽，最早 3599 秒后恢复'),
+        // Refusals: a chats/new the worker did not carry, and a request that failed under the app.
+        appLine(480, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        appLine(480, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503'),
+        appLine(540, 'ERROR', 'ANTHROPIC', '❌ Anthropic Messages 处理错误'),
+        // More error lines than the mode prints: of them, the last twenty.
+        ...Array.from({ length: 25 }, (_, at) => appLine(600 + at, 'ERROR', 'CHAT', `❌ 聊天处理错误 number ${at} of the app's own (ab@example.com)`))
+    ]
+    const workerLog = [
+        '2026-11-30T10:00:01.000Z request POST /egress -> 200 850ms',
+        '2026-11-30T10:00:02.000Z request POST /egress -> 504 30001ms',
+        '2026-11-30T10:00:03.000Z egress /api/v2/chats/new -> 502 (1/16 pages)',
+        '2026-11-30T10:00:04.000Z egress-stream /api/v2/chat/completions -> 200 (900 ms, 1/16 pages)',
+        '2026-11-30T10:00:05.000Z egress-stream /api/v2/chat/completions -> 503 (900 ms, 1/16 pages)',
+        '2026-11-30T10:00:06.000Z egress-stream /api/v2/chat/completions -> 502 (900 ms, 1/16 pages)',
+        '2026-11-30T10:00:07.000Z egress-stream /api/v2/chat/completions end (5200 ms)',
+        '2026-11-30T10:00:08.000Z egress-stream /api/v2/chat/completions cancelled (100 ms)',
+        '2026-11-30T10:00:09.000Z request POST /renew -> 500 12ms',
+        '2026-11-30T10:00:10.000Z token-refresh failed (refused, 300 ms)'
+    ]
+    fs.writeFileSync(here('app.log'), appLog.join('\n') + '\n')
+    fs.writeFileSync(here('worker.log'), workerLog.join('\n') + '\n')
+    // docker writes down what it is asked, and answers from the two files by the container it is asked about — told
+    // by `case`, as the scripts tell a name: in the bash of the development machine (5.3) `[ string = pattern ]`
+    // matches no pattern.
+    const script = here('read.sh')
+    fs.writeFileSync(script, lines.flatMap(line => line === anchor ? [line, ...[
+        'docker() {',
+        `  printf '%s\\n' "\${*//$'\\n'/ }" >> "${calls}"`,
+        '  case "$1" in',
+        `    ps) printf '%s\\n' ${names.map(name => `"${name}"`).join(' ')} ;;`,
+        `    logs) case "$*" in *"${worker}") cat "${here('worker.log')}" ;; *) cat "${here('app.log')}" ;; esac ;;`,
+        '  esac',
+        '}'
+    ]] : [line]).join('\n'))
+    const run = args => spawnSync('bash', [script, ...args], { encoding: 'utf8' })
+    const asked = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []
+    const list = ['ps --format {{.Names}}', 'ps --format {{.Names}}']
+    const logsAsked = { withTime: [`logs --since 2026-11-30T10:00:00Z ${app}`, `logs --since 2026-11-30T10:00:00Z ${worker}`], whole: [`logs ${app}`, `logs ${worker}`] }
+    // Without a time the logs are read from their start; with one, since it — and nothing else is asked: no health
+    // call, no request of any kind.
+    for (const [args, logs] of [[['retry'], logsAsked.whole], [['retry', '2026-11-30T10:00:00Z'], logsAsked.withTime]]) {
+        fs.rmSync(calls, { force: true })
+        const { status, stdout, stderr } = run(args)
+        assert.equal(status, 0, `${args.join(' ')}: ${stderr}`)
+        assert.deepEqual(asked(), [...list, ...logs], args.join(' '))
+        assert.doesNotMatch(asked().join('\n'), /exec|POST|\/egress|\/renew|\/forget|\/v1\//, 'what docker was asked')
+        assert.match(stdout, args.length === 2 ? /since 2026-11-30T10:00:00Z, read at \d\d:\d\d:\d\d\.\d{3}Z/ : /since the start of the logs, read at \d\d:\d\d:\d\d\.\d{3}Z/)
+        // The retries, with and without a stream — begun and delivered — and their lines, in the order of the log;
+        // of the notice's whole retry every switch is a begun line (Qwen2API-jy9).
+        assert.match(stdout, /stream begun 2 \| stream delivered 2 \| no-stream begun 3 \| no-stream delivered 2\n/)
+        // The counts line, the lines of the nine in the order of the log, and the next section's title.
+        const retries = stdout.split('--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)\n')[1].split('\n').slice(0, 11)
+        assert.deepEqual(retries.map(line => line.replace(/^.*\] /, '')), [
+            'stream begun 2 | stream delivered 2 | no-stream begun 3 | no-stream delivered 2',
+            '⚠️ 流式整体重试 (原因: upstream_5xx, 502)', '📝 流式整体重试成功 (原因: upstream_5xx, 502)',
+            '⚠️ 非流式整体重试 (原因: chats_new_timeout)', '📝 非流式整体重试成功 (原因: chats_new_timeout)',
+            '⚠️ 非流式整体重试 (原因: daily_limit_notice)', '⚠️ 非流式整体重试 (原因: daily_limit_notice)',
+            '📝 非流式整体重试成功 (原因: daily_limit_notice, 2 switches)',
+            '⚠️ 流式整体重试 (原因: daily_limit_notice)', '📝 流式整体重试成功 (原因: daily_limit_notice)',
+            '--- daily limit (Qwen2API-0mj)'
+        ])
+        // The daily limit, by the counter's patterns (tools/egress-log-watch.js): the notice, the rotator's two marks —
+        // one does not count as the other —, every account out, and the three ways of asking again; the delivered
+        // line of the whole retry read with the count of the switches and without it.
+        assert.match(stdout, /notices 1 \| a model marked 1 \| an account marked 1 \| every account out for the model 1\n/)
+        assert.match(stdout, /in the Anthropic stream 1 \| delivered 1 \| in an agent's turn 1 \| the request's whole retry: begun 3 \(a switch each\) \| delivered 2\n/)
+        // The refusals, as the sample counted them; a failed request's line begins with the words of a request, and is
+        // counted with them — the line says so.
+        assert.match(stdout, /app: chat requests 2 \(a failed one begins with the same words, and is counted too\) \| request failed 1 \| chat creation failed 1 \| the worker did not carry 1 \| ERROR 29 \| WARN 11\n/)
+        assert.match(stdout, /worker: egress calls 2 \| egress 504 1 \| chatsNew 502 1 \| stream heads 200 1 \| heads 5xx 2 \| heads 503 1 \| ended 1 \| cancelled 1 \| renew 500 1 \| token-refresh failed 1\n/)
+        // Of the error lines — 29 in all — the last twenty: they are the app's own lines, the last of them last.
+        const printed = stdout.split('--- error lines of the app (masked, last 20)\n')[1].split('\n').filter(Boolean)
+        assert.equal(printed.length, 20, 'the last twenty')
+        assert.match(printed[0], /number 5 of the app's own/)
+        assert.match(printed[19], /number 24 of the app's own/)
+        // What it prints of the logs is masked: the account comes with its local part cut, in the counts' lines no less.
+        assert.match(stdout, /ab\*\*\*@example\.com/)
+        assert.doesNotMatch(stdout, /ab@example|cd@example/)
+    }
 })
 
 // Since Qwen2API-z76 (2026-11-29): the carrying of the host scripts, tools/prod-host/carry.sh. Here its ssh and scp
