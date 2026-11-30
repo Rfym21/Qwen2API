@@ -30,7 +30,10 @@
  * the other runs it is never taken; and it is free again by the time the parent
  * has the process's `close` (350 of 350) — so "the application's working
  * directory, not let go yet" did not reproduce there, and what holds it on the
- * runner is still to be found. The retries cover each case alike.
+ * runner is still to be found. The retries cover each case alike. On the
+ * development machine, the processes whose current directory a given one is —
+ * what holds an empty directory so — are named by
+ * tools/diagnostics/find-cwd-holder.ps1 (Qwen2API-mhz).
  *
  * A removal that does not succeed is not a failed check: the caller is told
  * what became of the directory, the smoke says so and goes on.
