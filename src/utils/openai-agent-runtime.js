@@ -13,7 +13,7 @@ const { createUpstreamDeltaNormalizer, createClientToolNamePredicate } = require
 const {
   assertNoUpstreamFailure, UpstreamResponseError, isRateLimitError, isWafChallengeError,
   openAIErrorShape, unclassifiedFailure, upstreamModelOf, assertAnswerIsNotDailyLimitNotice,
-  DailyLimitNoticeError, DAILY_LIMIT_RETRY_LOG
+  DailyLimitNoticeError, DAILY_LIMIT_RETRY_LOG, withQuotaWait
 } = require('./upstream-error.js')
 const { recordFailedAccount, createAccountReplayBody } = require('./agent-account-failover.js')
 const {
@@ -761,8 +761,13 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
   const attemptedAccounts = new Set(currentAccount?.email ? [currentAccount.email] : [])
   let deliveredOutput = false
   let challengeFailovers = 0
-  // Since Qwen2API-0mj (2026-11-30): the switches made for the daily-limit notice — one at most.
-  let noticeSwitches = 0
+  // Since Qwen2API-jy9 (2026-11-30): the switches of the daily-limit notice are under the request's budget —
+  // the ceiling and the age of utils/whole-answer-retry.js — as on the other two roads. The controller's retry
+  // holds the count for the request, its clock started with the request; a caller that brings none gets one
+  // here, counted from the turn's start. The require is lazy, as in upstream-error.js#noteDailyLimitNotice:
+  // the retry module loads the request module, and that the account manager, which starts timers as it loads.
+  const takeNoticeSwitch = options.wholeAnswerRetry?.takeNoticeSwitch ||
+    require('./whole-answer-retry.js').createWholeAnswerRetry({ client: options.client }).takeNoticeSwitch
   const observeDelivery = callback => typeof callback === 'function'
     ? async (text, metadata) => {
         if (text) deliveredOutput = true
@@ -817,30 +822,48 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       )
     } catch (error) {
       if (!(error instanceof UpstreamResponseError)) throw error
-      // Since Qwen2API-0mj (2026-11-30): the notice gets the turn ONE switch to another account. A second notice,
-      // on the account it switched to, is the limit of that pair too, and goes back as the 429 it is: the frame
-      // error's quota keeps its rule of the attempt budget, the notice never becomes a chain of switches.
-      if (error instanceof DailyLimitNoticeError && noticeSwitches >= 1) throw error
+      const notice = error instanceof DailyLimitNoticeError
       // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.
-      recordFailedAccount(error, currentAccount, upstreamModelOf(retryBaseBody))
+      // The notice's pair was marked where the answer was read (utils/upstream-error.js#noteDailyLimitNotice),
+      // and the error says so: it is not marked again here — the mark, its line and the counter of the logs
+      // stay one per notice.
+      if (!(notice && error.accountFailureRecorded)) {
+        recordFailedAccount(error, currentAccount, upstreamModelOf(retryBaseBody))
+      }
       const quotaFailure = isRateLimitError(error)
       const challengeFailure = isWafChallengeError(error)
       const replayBody = (quotaFailure || challengeFailure) && !deliveredOutput
         ? createAccountReplayBody(options.requestBody)
         : null
       if (!replayBody || !currentAccount?.email || !(error.accountFailureRecorded || challengeFailure) ||
-          attemptNumber >= maxAttempts || typeof requestSender !== 'function' ||
+          (!notice && attemptNumber >= maxAttempts) || typeof requestSender !== 'function' ||
           clientDisconnected() || (challengeFailure && challengeFailovers >= 1)) {
         throw error
       }
+      // Since Qwen2API-0mj (2026-11-30): the notice gets the turn a switch to another account. Since Qwen2API-jy9:
+      // as many as the request has left for it — under the ceiling and by its age, asked of the controller's
+      // retry (utils/whole-answer-retry.js#takeNoticeSwitch) —, while another account is left for the model. With
+      // none of that left, the notice on the account it switched to is the limit of that pair too, and goes
+      // back as the 429 it is. The frame error's quota keeps its rule of the attempt budget; a round that was
+      // the notice is no attempt of the model's, and is not held to it. The switch is taken here, where it is
+      // made: refused above for another reason, no switch is spent.
+      if (notice && !takeNoticeSwitch()) throw error
 
       // Since Qwen2API-0mj (2026-11-30): taken for the request's model — an account whose quota mark is
       // for another model is a healthy replacement for this request.
       const replacementAccount = require('./account.js').getAccount([...attemptedAccounts], upstreamModelOf(replayBody))
-      if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) throw error
+      if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) {
+        // Since Qwen2API-jy9 (2026-11-30): nobody left to switch to. Every account out of the model is said with
+        // the wait of its soonest mark, as the request module says it when it refuses a request for want of an
+        // account (utils/upstream-error.js#withQuotaWait); with an account still unmarked — passed over for
+        // another reason —, the notice's error is the 429 it is.
+        const waitMs = require('./account.js').quotaWaitMsFor(upstreamModelOf(replayBody))
+        throw waitMs === null
+          ? error
+          : withQuotaWait(error, { rateLimited: true, retryAfter: Math.max(1, Math.ceil(waitMs / 1000)) })
+      }
       attemptedAccounts.add(replacementAccount.email)
       if (challengeFailure) challengeFailovers += 1
-      if (error instanceof DailyLimitNoticeError) noticeSwitches += 1
       logger.warn(`Agent attempt ${attemptNumber}/${maxAttempts}: ${error.code}${error instanceof DailyLimitNoticeError ? ` (${DAILY_LIMIT_RETRY_LOG})` : ''}; retrying with a different healthy account`, 'AGENT')
       currentAccount = replacementAccount
       // Re-externalize the original complete prompt; never reuse another account's
@@ -881,6 +904,9 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       currentResponse = retryResponse.response
       retryBaseBody = retryResponse.requestBody || replayBody
       upstreamContext = { chatId: retryResponse.chatId || null, parentId: null, responseId: null }
+      // Since Qwen2API-jy9 (2026-11-30): the round that was the notice is no attempt of the model's — it is not
+      // counted as one, and the round that replaces it has the number it had. The loop counts one on as it goes on.
+      if (notice) attemptNumber -= 1
       continue
     }
     // La decisión es de la puerta: un snapshot de este intento más la política de esta

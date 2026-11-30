@@ -118,8 +118,14 @@ console.log('image/video requests (发送图片视频请求): ' + count(A, /发�
 console.log('v2 会话已续期: ' + count(A, /v2 会话已续期/) + ' | v2 会话续期失败: ' + count(A, /v2 会话续期失败/) + ' | v2 会话恢复完成: ' + count(A, /v2 会话恢复完成/));
 const retryW = A.filter(x => /\[WARN\].*(?:非流式|流式)整体重试 \(原因:/.test(x.l));
 const retryI = A.filter(x => /(?:非流式|流式)整体重试成功/.test(x.l));
+// Since Qwen2API-jy9 (2026-11-30): the delivered line of a request switched for the daily-limit notice says how many
+// switches it took (src/utils/whole-answer-retry.js). The count is no part of the reason it is tallied by.
+const reasonOf = x => (/(?:非流式|流式)整体重试成功 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1].replace(/, \d+ switch(?:es)?$/, '');
+const switches = retryI.map(x => (/整体重试成功 \(原因: daily_limit_notice, (\d+) switch(?:es)?\)/.exec(x.l) || [0, null])[1])
+  .filter(x => x !== null).map(Number);
 console.log('jk9 retries started: ' + retryW.length + ' ' + JSON.stringify(tally(retryW, x => (/(?:非流式|流式)整体重试 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
-console.log('jk9 retries delivered: ' + retryI.length + ' ' + JSON.stringify(tally(retryI, x => (/(?:非流式|流式)整体重试成功 \(原因: ([^)]*)\)/.exec(x.l) || [0, '?'])[1])));
+console.log('jk9 retries delivered: ' + retryI.length + ' ' + JSON.stringify(tally(retryI, reasonOf)));
+console.log('jy9 notice switches of the delivered: ' + switches.reduce((sum, n) => sum + n, 0) + ' over ' + switches.length + ' request(s) | more than one switch: ' + switches.filter(n => n > 1).length);
 // A stream's own words — not the same inside the words of an answer read whole.
 console.log('6qx stream retries started: ' + retryW.filter(x => /(?<!非)流式整体重试 \(/.test(x.l)).length + ' | delivered: ' + retryI.filter(x => /(?<!非)流式整体重试成功/.test(x.l)).length);
 console.log('  started at: ' + times(retryW) + ' | delivered at: ' + times(retryI));

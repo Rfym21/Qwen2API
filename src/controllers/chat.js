@@ -456,8 +456,10 @@ const handleOpenAIAgentStream = async (
         // request's whole retry to make, and making it is the caller's (utils/whole-answer-retry.js) — as in the
         // handler of a whole answer below. Asked of the retry first: wants() is false once anything was written.
         // Since Qwen2API-0mj (2026-11-30): the daily-limit notice does not get the request's retry here either —
-        // its one switch to another account is the runtime's own, made inside the turn; and by the time its error
+        // its switch to another account is the runtime's own, made inside the turn; and by the time its error
         // comes out the stream is committed (the notice's first frame committed it), which wants() reads.
+        // Since Qwen2API-jy9: the switches are as many as the request has left for the notice (the runtime asks
+        // the same retry), and they are the runtime's own still.
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
@@ -592,8 +594,9 @@ const handleOpenAIAgentNonStream = async (
         // turn read from its first frame. Only such a break is let out — of a round's answer as it was read;
         // never a call refused on a correcting round of this turn's, whatever the word on it — and only while
         // the request still has its retry. Every other failure is answered below, as before.
-        // Since Qwen2API-0mj (2026-11-30): not for the daily-limit notice — its one switch to another account
-        // is the runtime's own, made inside the turn; the request's retry is not a second one.
+        // Since Qwen2API-0mj (2026-11-30): not for the daily-limit notice — its switches to other accounts
+        // are the runtime's own, made inside the turn (as many as the request has left for the notice since
+        // Qwen2API-jy9); the request's retry is not one more.
         if (!(error instanceof DailyLimitNoticeError) && options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI 非流式 Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
