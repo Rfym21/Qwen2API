@@ -610,16 +610,24 @@ describe('el pool: una cuenta sin cuota sale del sorteo', () => {
     assert.ok(ends > Date.now() + 60 * 1000, 'un defecto de segundos volveria al bucle enseguida');
   });
 
-  it('el enfriamiento caduca solo: pasada la espera la cuenta vuelve', () => {
+  // Since Qwen2API-056 (2026-11-30): the wait for a cooldown to be over is a wait for the condition, not a sleep.
+  // The test below sets a cooldown of 5 ms and slept 25 ms: on a loaded machine of the gate that was not always
+  // enough, and the test blinked. Polled every 5 ms, with a ceiling of 2 s; at the ceiling it fails and says so.
+  const untilAvailableAgain = async (rot, cooldownMs, what) => {
+    const deadline = Date.now() + 2000;
+    while (rot.getStats().available !== 2) {
+      if (Date.now() > deadline) assert.fail(`${what}: the account was not back within 2 s of a cooldown of ${cooldownMs} ms`);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+
+  it('el enfriamiento caduca solo: pasada la espera la cuenta vuelve', async () => {
     const rot = new AccountRotator();
     rot.setAccounts(accounts);
     rot.quotaCooldownPeriod = 5;
     rot.recordQuotaExhausted('a@x.io', null);
     assert.equal(rot.getStats().available, 1);
-    return new Promise(resolve => setTimeout(() => {
-      assert.equal(rot.getStats().available, 2, 'la cuota vuelve; el destierro no es permanente');
-      resolve();
-    }, 25));
+    await untilAvailableAgain(rot, 5, 'la cuota vuelve; el destierro no es permanente');
   });
 
   it('el refresco periodico de token NO revive una cuenta sin cuota', () => {
