@@ -137,7 +137,10 @@ repository (and skips itself, saying so, where there is none).
 From Git Bash on Windows every `docker run` below needs `MSYS_NO_PATHCONV=1` —
 without it the `/work` and `/out` of a mount option are rewritten into Windows
 paths — and `<worktree>` is a Windows path, as `C:/temp/gate-out` is. The
-builds carry no such path; the flag does no harm there:
+builds carry no such path; the flag does no harm there. `<worktree>` may hold
+Cyrillic letters — a user directory with them mounts as it is, `--bless`
+included (checked 2026-11-30) — so the tree does not need to be copied
+anywhere first:
 
 ```bash
 MSYS_NO_PATHCONV=1 docker build -t qwen2api-gate-node24 tools/gate-image
@@ -197,6 +200,56 @@ It compares no count: the number of generated tests varies with the Node
 version. A red run is a failed, cancelled, skipped or todo test, a file that
 ran no test, a crash or a hang past `WORKER_TESTS_TIMEOUT_MS` (CI gives a file
 150 s), or a file that reported no summary.
+
+## Mutations
+
+`tools/mutate.js` is the mutation run with a control (Qwen2API-mhz): each
+mutant of a spec is applied to a file of the tree in its turn, the tests named
+for it are run, and the file is put back and read back. It took the place of
+the three volatile runners of 29–30.11, each session writing its own.
+
+```bash
+node tools/mutate.js <tree> <spec module> [--only ID,ID] [--check] [--out file] [--restore]
+node tools/mutate.js --restore
+```
+
+- A spec is a CommonJS module: a list of `{ id, file, find, replace, tests }` —
+  `file` from the root of the tree, `find` a string that occurs in the file
+  exactly once, `tests` a list of test files or of pairs `[file, test name
+  pattern]`. An anchor found zero times, or more than once, makes the mutant
+  `ESCAPED` with the count said, its tests not run. The specs of a task live
+  outside the repository, as they do now; `--check` looks for the anchors
+  alone and runs nothing (exit 1 when one is not found exactly once).
+- The control comes first: every group of tests is run once on the tree as it
+  is, and one that is not green stops the run — nothing is judged (exit 2). A
+  mutant "caught" by a test that is red on its own proves nothing: on
+  2026-11-28 four times it was the test that was red, not the code.
+- A mutant is caught when one of its runs is red, hangs (the ceiling is 240 s
+  on a file, `MUTATE_RUN_TIMEOUT_MS` to change it; a hang is caught and marked
+  so) or ends with 0 before reporting anything. `ESCAPED` is a layer without a
+  distinguishing test: write the test, or remove the dead branch. A run in
+  which no test passed catches nothing — the mutant is `ESCAPED`, and that is
+  said. A mutant that breaks the syntax of its `.js`, `.cjs` or `.mjs` file is
+  `BROKEN`: the loading of the test would catch it and nothing else — its
+  tests are not run, it is judged neither way, and the run ends with 3.
+- Run it on a copy of the tree. Before a mutant is applied, the original of
+  its file is put away in `<the system's temporary
+  directory>/qwen2api-mutate/`, and a run that finds a record there stops with
+  the file it names (exit 4): `--restore` puts the original back first — not
+  while the run that wrote the record is still going, which is refused the
+  same way. The journal of a container dies with it — after a hard stop
+  there, compare the copy with the original (`diff -rq`).
+- The runs take the environment of CI's `regression` job (the variables of
+  "The test gate") and the node that runs the script. On the host's Node 25
+  `tests/signin-errors.test.js` fails on its way out with a libuv assert: a red
+  control on it does not mean the test is red — run such a file in the
+  `qwen2api-gate-node24` container.
+
+Exit codes: 0 — all caught; 1 — some escaped; 2 — red control; 3 — the
+arguments are at fault, or the spec is (a `BROKEN` mutant included), or the
+journal cannot be written, or the runner itself failed; 4 — a file not
+restored. The runner's own test is `tests/mutate-runner.test.js`; its check
+by mutation is told of in the commit that brought it.
 
 ## Session Close: Leave Nothing Unsaved
 
