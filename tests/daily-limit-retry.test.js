@@ -47,8 +47,14 @@ const AccountRotator = require('../src/utils/account-rotator')
 const requestModule = require('../src/utils/request.js')
 const realSendChatRequest = requestModule.sendChatRequest
 const upstreamError = require('../src/utils/upstream-error')
-const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG } = upstreamError
+const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG, DailyLimitNoticeError } = upstreamError
+const { createWholeAnswerRetry, setWholeAnswerRetryForTests, WHOLE_ANSWER_RETRY_BUDGET_MS } = require('../src/utils/whole-answer-retry')
+const { oneAccountForRequest } = require('../src/utils/chat-helpers')
+const config = require('../src/config/index.js')
 const { logger } = require('../src/utils/logger')
+// What the Anthropic handler asks the request module to forget of a reused history prefix.
+const invalidatedPrefixes = []
+requestModule.invalidateContextPrefix = key => { invalidatedPrefixes.push(key) }
 
 // --- material ------------------------------------------------------------------------------
 
@@ -92,15 +98,24 @@ let sends = []
 let responder = null
 let throughTheRealOne = false
 requestModule.sendChatRequest = async (body, options = {}) => {
-  sends.push({ model: body?.model, excluded: [...(options.excludeEmails || [])], pinned: options.currentAccount?.email || null })
+  sends.push({
+    model: body?.model, excluded: [...(options.excludeEmails || [])], pinned: options.currentAccount?.email || null,
+    prefixKey: options.contextPrefixKey ?? null
+  })
   if (throughTheRealOne) return realSendChatRequest(body, options)
   if (responder) {
     const result = responder(body, options)
     if (result !== undefined) return result
   }
   const next = upstreamPlan.shift()
-  if (!next) return { status: false, response: null, message: 'offline test: no more answers planned', failure: unclassifiedFailure(503) }
-  return { status: true, response: streamOf(next.frames), currentAccount: next.account }
+  // With nothing left in the plan there is no account to serve the request: said as the real module says it.
+  if (!next) {
+    return { status: false, response: null, message: "Today's limit of the model is reached on every account; ask again after Retry-After, or switch to another model", failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: 3600 } }
+  }
+  return {
+    status: true, response: next.stream ? next.stream() : streamOf(next.frames), currentAccount: next.account,
+    ...(next.extra || {})
+  }
 }
 // The controllers, after the stand-in is in place: they take sendChatRequest as they load.
 const { handleAnthropicMessages, handleAnthropicStream } = require('../src/controllers/anthropic')
@@ -166,12 +181,34 @@ const askAnthropic = (res, { stream, model = PLUS, extra = {} }) => handleAnthro
 const plan = (first, second) => { upstreamPlan = [{ account: FIRST, frames: first }, { account: SECOND, frames: second }] }
 const modelsMarked = email => [...(accountManager.accountRotator.quotaCooldownUntil.get(email)?.keys() || [])]
 
+/**
+ * qwen's two calls as the real request module makes them, answered from the test: chats/new always, and
+ * completions by `answer` — given the account it was made on and the call’s number. Records what it was asked.
+ */
+const stubbingQwen = (answer) => {
+  const byToken = Object.fromEntries([FIRST, SECOND, THIRD].map(account => [account.token, account.email]))
+  const calls = { chatsNew: 0, completions: [] }
+  const originalPost = axios.post
+  axios.post = async (url, _payload, requestConfig) => {
+    if (String(url).endsWith('/chats/new')) {
+      calls.chatsNew += 1
+      return { status: 200, headers: {}, data: { success: true, data: { id: `chat-${calls.chatsNew}` } } }
+    }
+    const bearer = String(requestConfig.headers.Authorization || requestConfig.headers.authorization || '')
+    const email = byToken[bearer.replace(/^Bearer /, '')]
+    calls.completions.push(email)
+    return { status: 200, headers: { 'content-type': 'text/event-stream' }, data: streamOf(answer(email, calls.completions.length)) }
+  }
+  return { calls, restore: () => { axios.post = originalPost } }
+}
+
 before(async () => { await accountManager._initPromise })
 beforeEach(() => {
   upstreamPlan = []
   sends = []
   responder = null
   throughTheRealOne = false
+  invalidatedPrefixes.length = 0
   accountManager.accountTokens = [FIRST, SECOND, THIRD]
   accountManager.isInitialized = true
   accountManager.accountRotator = new AccountRotator()
@@ -213,15 +250,15 @@ describe('the watch: the text is held while it is a start of the notice, and giv
       assert.equal(pieces.join(''), NOTICE)
       const watch = createDailyLimitNoticeWatch()
       for (const piece of pieces) assert.equal(watch.push(piece), null, JSON.stringify(piece))
-      assert.deepEqual(watch.end(), { notice: true, held: '' })
+      assert.deepEqual(watch.end(), { notice: true, held: NOTICE })
     }
   })
 
   it('edge whitespace at the start is allowed, at the end too; inside it is another text', () => {
     const watch = createDailyLimitNoticeWatch()
     assert.equal(watch.push(' \n'), ' \n', 'whitespace alone is written at once — the notice is judged without it')
-    assert.equal(watch.push(`${NOTICE}\n`), null)
-    assert.deepEqual(watch.end(), { notice: true, held: '' })
+    assert.equal(watch.push(`${NOTICE}\n`), null, 'the newline after the notice waits for a word that may follow')
+    assert.deepEqual(watch.end(), { notice: true, held: `${NOTICE}\n` }, 'the notice, with what it held — never to be written')
 
     const doubled = createDailyLimitNoticeWatch()
     const where = NOTICE.indexOf('limit. Upgrade')
@@ -247,14 +284,14 @@ describe('the watch: the text is held while it is a start of the notice, and giv
     assert.deepEqual(watch.end(), { notice: false, held: "You've" })
   })
 
-  it('release(): what was held comes back, in order, and the watch is off from here', () => {
+  it('commit(): what was held comes back, in order, and the watch stays on for the words after the block', () => {
     const watch = createDailyLimitNoticeWatch()
-    assert.equal(watch.release(), '', 'nothing held: nothing comes back, and the watch stays on')
+    assert.equal(watch.commit(), '', 'nothing held: nothing comes back, and the watch stays on')
     assert.equal(watch.push("You've reached"), null)
-    assert.equal(watch.release(), "You've reached")
-    assert.equal(watch.release(), '', 'nothing held twice')
-    assert.equal(watch.push(NOTICE), NOTICE, 'off: even the notice itself comes back as it went in')
-    assert.deepEqual(watch.end(), { notice: false, held: '' })
+    assert.equal(watch.commit(), "You've reached")
+    assert.equal(watch.commit(), '', 'nothing held twice')
+    assert.equal(watch.push(NOTICE), null, 'still on: the words after the block are watched')
+    assert.deepEqual(watch.end(), { notice: true, held: NOTICE })
   })
 
   it('a text from inside the notice, not at its start, is not held', () => {
@@ -441,9 +478,15 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
       const lines = await withLogs(async () => {
         const res = stream ? streamRes() : jsonRes()
         await askOpenAI(res, { stream })
-        const wire = stream ? res.output : JSON.stringify(res.body)
-        assert.doesNotMatch(wire, /"content":"pong?"/, `${stream ? 'stream' : 'no stream'}: no answer was delivered`)
-        assert.match(wire, /insufficient_quota/, `${stream ? 'stream' : 'no stream'}: the failure of the second answer`)
+        if (stream) {
+          // The second answer was the old quota frame, and nothing had been written: a real 429, not one frame of content.
+          assert.equal(res.statusCode, 429, 'the failure of the second answer: the old quota frame')
+          assert.equal(JSON.parse(res.output).error.type, 'insufficient_quota')
+          assert.equal(openaiFrames(res.output).length, 0, 'no answer was delivered')
+        } else {
+          assert.equal(res.statusCode, 429, 'the failure of the second answer: the old quota frame')
+          assert.equal(res.body.choices, undefined, 'no answer was delivered')
+        }
       })
       const words = stream ? '流式整体重试' : '非流式整体重试'
       assert.equal(named(lines, `warn REQUEST ${words} (原因: daily_limit_notice)`).length, 1, lines().join('\n'))
@@ -463,20 +506,21 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
       assert.equal(res.statusCode, 429)
       const error = JSON.parse(stream ? res.output : JSON.stringify(res.body)).error
       assert.equal(error.type, 'insufficient_quota')
+      assert.equal(error.code, 'insufficient_quota', 'the wire’s native code, whichever catch answered')
       assert.equal(String(res.headers['Retry-After']), String(HOUR))
       assert.deepEqual(modelsMarked(FIRST.email), [MAX])
       assert.deepEqual(modelsMarked(SECOND.email), [MAX], 'the second pair is out of rotation too')
     }
   })
 
-  it('no other account for the model: one 429 with Retry-After, no loop', async () => {
+  it('no other account for the model: one 429 with Retry-After, no loop (through the request module’s own refusal)', async () => {
     // The other accounts are out of this model already; the refusal of the second request is the rotator's own.
     accountManager.accountRotator.recordQuotaExhausted(SECOND.email, null, MAX)
     accountManager.accountRotator.recordQuotaExhausted(THIRD.email, null, MAX)
     responder = (body, options) => {
       if (sends.length === 1) return undefined
       assert.equal(accountManager.getAccount([], body.model), null, 'the rotator has nobody for the model')
-      return { status: false, response: null, message: '没有可用的账户令牌', failure: unclassifiedFailure(503) }
+      return { status: false, response: null, message: "Today's limit of the model is reached on every account; ask again after Retry-After, or switch to another model", failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: 3600 } }
     }
     plan(notice())
     const res = jsonRes()
@@ -486,6 +530,182 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
     assert.equal(String(res.headers['Retry-After']), String(HOUR))
     assert.equal(sends.length, 2)
     assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+  })
+
+  it('a retry refused for another reason is answered as what it is — not as the notice’s 429', async () => {
+    // qwen answered the head of the second request with a 502: the request module hands the refusal on with its
+    // own verdict. The second account is healthy; saying "insufficient quota" of it would lie.
+    responder = () => {
+      if (sends.length === 2) {
+        return { status: false, response: null, message: 'Unexpected status 502', failure: unclassifiedFailure(502), upstreamStatus: 502 }
+      }
+    }
+    plan(notice())
+    const res = jsonRes()
+    await askOpenAI(res, { stream: false })
+    assert.equal(res.statusCode, 502)
+    assert.equal(res.body.error.type, 'upstream_error')
+    assert.equal(res.headers['Retry-After'], undefined)
+    assert.equal(sends.length, 2)
+    assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+    assert.deepEqual(modelsMarked(SECOND.email), [], 'the healthy account is not marked')
+  })
+
+  it('a request older than the retry’s budget is not asked again for the notice: 429', async () => {
+    // The whole retry of a death is made only while the request is younger than half of qwen's own time for an
+    // answer; the notice's retry is the same request made from its start, and asks the same.
+    let now = 1000
+    setWholeAnswerRetryForTests({ now: () => now })
+    try {
+      responder = () => { if (sends.length === 1) now += WHOLE_ANSWER_RETRY_BUDGET_MS + 1 }
+      plan(notice(), answer('pong'))
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 429)
+      assert.equal(sends.length, 1)
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('a client that went away as the answer ended is not asked again for, and is answered nothing', async () => {
+    const req = {
+      body: { model: MAX, max_tokens: 64, stream: false, messages: MESSAGES },
+      enable_thinking: false, enable_web_search: false, has_tools: false, allowed_tool_names: [], upload_account: null
+    }
+    // The client leaves as the last frame of the answer is read: the notice is on it, whole.
+    async function* gen() {
+      try { for (const chunk of notice()) yield Buffer.from(chunk) } finally { req.aborted = true }
+    }
+    const stream = gen()
+    stream.on = () => stream
+    upstreamPlan = [{ account: FIRST, stream: () => stream }]
+    const lines = await withLogs(async () => {
+      const res = jsonRes()
+      await handleChatCompletion(req, res)
+      assert.equal(res.writableEnded, false, 'nothing is answered to a client that left')
+      assert.equal(res.body, null)
+    })
+    assert.equal(sends.length, 1)
+    assert.equal(lines().filter(line => line.startsWith('error ')).length, 0, 'and nothing of it is logged as a failure')
+  })
+
+  it('the notice inside the legacy <think> wrapper is the notice too — the mode that folds the reasoning into the content', async () => {
+    const legacyBefore = config.legacyReasoningInContent
+    config.legacyReasoningInContent = true
+    try {
+      for (const [name, frames] of [
+        ['the reasoning came, then the notice as the text', [thinkFrame('The word is pong.'), ...notice()]],
+        ['the notice in the reasoning, and no text after it', [thinkFrame(NOTICE), stopFrame(), done]]
+      ]) {
+        for (const stream of [true, false]) {
+          accountManager.accountRotator.reset()
+          sends = []
+          upstreamPlan = [{ account: FIRST, frames }]
+          const res = stream ? streamRes() : jsonRes()
+          await askOpenAI(res, { stream })
+          if (stream) {
+            // In the legacy mode the wrapper is written as it comes, so the stream is committed: the error frame ends it.
+            const errors = openaiFrames(res.output).filter(item => item.error)
+            assert.equal(errors.length, 1, name)
+            assert.equal(errors[0].error.type, 'insufficient_quota', name)
+          } else {
+            assert.equal(res.statusCode, 429, name)
+            assert.equal(res.body.error.type, 'insufficient_quota', name)
+          }
+          assert.deepEqual(modelsMarked(FIRST.email), [MAX], name)
+        }
+      }
+      // An answer that quotes the notice after its own words is an answer, wrapper or not.
+      accountManager.accountRotator.reset()
+      upstreamPlan = [{ account: FIRST, frames: answer(`Sure, here it is: "${NOTICE}"`) }]
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 200)
+      assert.equal(accountManager.accountRotator.quotaCooldownUntil.size, 0)
+    } finally {
+      config.legacyReasoningInContent = legacyBefore
+    }
+  })
+
+  it('the agent’s switch keeps the history prefix: qwen answered the notice without reading it', async () => {
+    plan(notice(), agentAnswer())
+    const res = jsonRes()
+    await askOpenAI(res, { stream: false, ...AGENT })
+    assert.equal(sends.length, 2)
+    assert.ok(sends[0].prefixKey, 'the request carries a prefix key of its history')
+    assert.equal(sends[1].prefixKey, sends[0].prefixKey, 'the switch re-sends with it: no upload and parse of the history again')
+  })
+
+  it('a line break in front of the notice commits the stream: the line break goes out as it always did, the notice does not; marked, the error, no retry', async () => {
+    // Whitespace alone is never held — the order of what a round delivers does not change for the notice's sake
+    // (the agent-turn corpus of the gate holds that order). The notice was only ever seen starting with its word.
+    upstreamPlan = [{ account: FIRST, frames: [answerFrame('\n\n'), ...notice()] }]
+    const res = streamRes()
+    await askOpenAI(res, { stream: true })
+    const frames = openaiFrames(res.output)
+    assert.deepEqual(frames.filter(item => Object.hasOwn(item.choices?.[0]?.delta || {}, 'content')).map(item => item.choices[0].delta.content),
+      ['\n\n'])
+    const errors = frames.filter(item => item.error)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].error.type, 'insufficient_quota')
+    assert.equal(sends.length, 1)
+    assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+  })
+
+  it('through the real request module: the notice, and every other account already out of the model — the 429 carries the wait of the soonest mark', async () => {
+    // The refusal of the second request is the real one here: no account left for the model, said with the wait.
+    accountManager.accountRotator.recordQuotaExhausted(SECOND.email, 600, MAX)
+    accountManager.accountRotator.recordQuotaExhausted(THIRD.email, 3600, MAX)
+    const qwen = stubbingQwen(() => notice())
+    throughTheRealOne = true
+    try {
+      const lines = await withLogs(async () => {
+        const res = jsonRes()
+        await askOpenAI(res, { stream: false })
+        assert.equal(res.statusCode, 429)
+        assert.equal(res.body.error.type, 'insufficient_quota')
+        const retryAfter = Number(res.headers['Retry-After'])
+        assert.ok(retryAfter > 0 && retryAfter <= 600, `the soonest of the marks, not the notice’s hour: ${retryAfter} s`)
+      })
+      assert.match(lines().find(line => line.includes('的额度在所有可用账户上已用尽，最早 ')), /最早 \d+ 秒后恢复/)
+    } finally {
+      qwen.restore()
+      throughTheRealOne = false
+    }
+    assert.deepEqual(qwen.calls.completions, [FIRST.email], 'one request to qwen: the second found no account')
+    assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+  })
+
+  it('through the real request module: a request that finds every account already out of its model — 429 with the wait, and nothing asked of qwen', async () => {
+    for (const road of ['openai', 'anthropic']) {
+      // The roads ask for different models: the OpenAI one for qwen3.8-max, the Anthropic one for qwen3.7-plus.
+      const asked = road === 'openai' ? MAX : PLUS
+      accountManager.accountRotator.reset()
+      accountManager.accountRotator.recordQuotaExhausted(FIRST.email, 1200, asked)
+      accountManager.accountRotator.recordQuotaExhausted(SECOND.email, 1800, asked)
+      accountManager.accountRotator.recordQuotaExhausted(THIRD.email, 3600, asked)
+      const qwen = stubbingQwen(() => answer('pong'))
+      throughTheRealOne = true
+      try {
+        const lines = await withLogs(async () => {
+          const res = jsonRes()
+          if (road === 'openai') await askOpenAI(res, { stream: false })
+          else await askAnthropic(res, { stream: false })
+          assert.equal(res.statusCode, 429, road)
+          assert.equal(res.body.error.type, road === 'openai' ? 'insufficient_quota' : 'rate_limit_error', road)
+          const retryAfter = Number(res.headers['Retry-After'])
+          assert.ok(retryAfter > 0 && retryAfter <= 1200, `${road}: the wait of the soonest mark — ${retryAfter} s`)
+        })
+        assert.equal(lines().filter(line => line.includes('的额度在所有可用账户上已用尽，最早 ')).length, 1, road)
+        assert.equal(lines().filter(line => line.startsWith('error ')).length, 0, `${road}: the limit is qwen’s, not an error of the service`)
+      } finally {
+        qwen.restore()
+        throughTheRealOne = false
+      }
+      assert.equal(qwen.calls.chatsNew, 0, `${road}: no chat is made`)
+      assert.deepEqual(qwen.calls.completions, [], `${road}: nothing is asked of qwen`)
+    }
   })
 
   it('a request bound to one account — its pictures are on it — is not asked again: 429, the pair marked', async () => {
@@ -651,6 +871,78 @@ describe('/v1/messages: held, and the round made again inside the stream', () =>
     assert.ok(anthropicEvents(res.output).some(item => item.event === 'message_stop'))
   })
 
+  it('the reused history prefix is not forgotten after the notice: qwen answered without reading it', async () => {
+    // Any other upstream error may be the stale prefix and is forgotten (tests/chat-challenge.test.js); the
+    // notice is not — forgetting it would make every later request upload and parse the whole history again.
+    upstreamPlan = [
+      { account: FIRST, frames: notice(), extra: { contextPrefixReused: true } },
+      { account: SECOND, frames: notice(), extra: { contextPrefixReused: true } }
+    ]
+    const res = jsonRes()
+    await askAnthropic(res, { stream: false })
+    assert.equal(res.statusCode, 429)
+    assert.equal(sends.length, 2)
+    assert.deepEqual(invalidatedPrefixes, [])
+  })
+
+  it('stream, with tools: the notice followed by a brace the text parser still holds is not the notice — delivered whole', async () => {
+    upstreamPlan = [{ account: FIRST, frames: [answerFrame(NOTICE), answerFrame('\n{'), stopFrame(), done] }]
+    const res = streamRes()
+    await askAnthropic(res, { stream: true, extra: { tools: [{ name: 'get_time', description: 't', input_schema: { type: 'object', properties: {} } }] } })
+    const text = anthropicText(res.output)
+    assert.ok(text.startsWith(NOTICE), JSON.stringify(text))
+    assert.ok(text.includes('{'), 'the brace the parser held came after it')
+    assert.equal(anthropicEvents(res.output).filter(item => item.event === 'error').length, 0)
+    assert.equal(accountManager.accountRotator.quotaCooldownUntil.size, 0)
+  })
+
+  it('stream: the round that was the notice is no attempt of the turn gate — the first round judged is the first attempt', async () => {
+    // tool_choice=any and prose: the gate rejects the round; the number of the attempt it names is the count
+    // of the rounds the model answered, the notice's not among them.
+    upstreamPlan = [
+      { account: FIRST, frames: notice() },
+      { account: SECOND, frames: answer('pong, and no tool at all') },
+      { account: SECOND, frames: answer('pong, and no tool at all') }
+    ]
+    const lines = await withLogs(async () => {
+      const res = streamRes()
+      await askAnthropic(res, { stream: true, extra: { tool_choice: { type: 'any' }, tools: [{ name: 'get_time', description: 't', input_schema: { type: 'object', properties: {} } }] } })
+      assert.equal(anthropicText(res.output), 'pong, and no tool at allpong, and no tool at all')
+    })
+    assert.equal(sends.length, 3, 'the notice, the prose round the gate rejected, and the correcting round')
+    const judged = lines().find(line => line.includes('被拒绝'))
+    assert.match(judged, /attempt 1\/3/, judged)
+  })
+
+  it('stream: a line break in front of the notice goes out as it always did; the notice does not — marked, the error event, no switch', async () => {
+    upstreamPlan = [{ account: FIRST, frames: [answerFrame('\n\n'), ...notice()] }]
+    const res = streamRes()
+    await askAnthropic(res, { stream: true })
+    assert.equal(anthropicText(res.output), '\n\n')
+    const errors = anthropicEvents(res.output).filter(item => item.event === 'error')
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].data.error.type, 'rate_limit_error')
+    assert.equal(sends.length, 1)
+    assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
+  })
+
+  it('stream: text held as a start of the notice is written before a block of another kind that opens after it — in order', async () => {
+    // The watch holds "You've reached"; a thinking block opens before the text goes on: the held words go out
+    // first, and the block does not get ahead of them. (Phases do not go back from answer to thinking in
+    // practice; the order is what is pinned here, not the shape.)
+    const start = "You've reached"
+    upstreamPlan = [{ account: FIRST, frames: [answerFrame(start), thinkFrame('and so on.'), answerFrame(' that.'), stopFrame(), done] }]
+    const res = streamRes()
+    await askAnthropic(res, { stream: true })
+    const blocks = anthropicEvents(res.output)
+      .filter(item => item.event === 'content_block_start')
+      .map(item => item.data.content_block.type)
+    assert.deepEqual(blocks, ['text', 'thinking', 'text'])
+    assert.equal(anthropicText(res.output), `${start} that.`)
+    assert.equal(sends.length, 1)
+    assert.equal(accountManager.accountRotator.quotaCooldownUntil.size, 0)
+  })
+
   it('stream: a request bound to one account is not switched — the error is the way out', async () => {
     let switched = 0
     const res = streamRes()
@@ -663,5 +955,50 @@ describe('/v1/messages: held, and the round made again inside the stream', () =>
     assert.equal(switched, 0, 'no other account can serve a request with pictures')
     assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
     assert.equal(anthropicText(res.output), '')
+  })
+})
+
+// ===================================================================================
+describe('the account of a request with pictures is taken for the request’s model', () => {
+  it('oneAccountForRequest(model): an account out of another model’s limit uploads; without a model a per-model mark keeps nobody out', () => {
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, MAX)
+    assert.equal(oneAccountForRequest(PLUS).get().email, FIRST.email, 'its qwen3.7-plus is intact')
+    accountManager.accountRotator.reset()
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, MAX)
+    assert.equal(oneAccountForRequest(MAX).get().email, SECOND.email)
+    accountManager.accountRotator.reset()
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, MAX)
+    assert.equal(oneAccountForRequest().get().email, FIRST.email, 'without a model: the per-model mark keeps nobody out, as before the marks')
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email)
+    accountManager.accountRotator.reset()
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email)
+    assert.equal(oneAccountForRequest().get().email, SECOND.email, 'a whole-account mark does')
+  })
+})
+
+// ===================================================================================
+describe('the request’s retry for the notice, asked of the retry itself', () => {
+  it('a client that went away with the answer: the handler lets the error out, run asks nothing again and answers nothing', async () => {
+    let gone = false
+    const retry = createWholeAnswerRetry({ client: { gone: () => gone }, spoken: () => false })
+    let sends = 0
+    let answered = false
+    // The handler's question first, while the client is there: the error goes out to run, not to the handler's own answer.
+    assert.equal(retry.wants(new DailyLimitNoticeError()), true)
+    const result = await retry.run({
+      send: async () => { sends += 1; return { status: true, response: {} } },
+      answer: async () => { gone = true; throw new DailyLimitNoticeError() },
+      refused: async () => { answered = true }
+    })
+    assert.equal(result, false)
+    assert.equal(sends, 1, 'asked once: nothing is asked for a client that left')
+    assert.equal(answered, false, 'and nothing is answered')
+  })
+
+  it('with the client already gone the handler lets the error out too — nothing is the handler’s to answer, whatever else', () => {
+    // Gone outweighs the rest: the stream shown, the request bound to one account — none of it is answered now.
+    const retry = createWholeAnswerRetry({ client: { gone: () => true }, spoken: () => true, pinned: () => true })
+    assert.equal(retry.wants(new DailyLimitNoticeError()), true)
+    assert.equal(retry.wants(Object.assign(new Error('other side closed'), { code: 'ECONNRESET' })), true, 'as for a death')
   })
 })

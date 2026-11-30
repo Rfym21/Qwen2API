@@ -700,12 +700,28 @@ const sendChatRequest = async (body, options = {}) => {
     // Since Qwen2API-0mj (2026-11-30) the account is taken for the request's model: one whose quota
     // mark is for another model still serves this request.
     const excludeEmails = Array.isArray(options.excludeEmails) ? options.excludeEmails : []
+    const model = upstreamModelOf(body)
     const currentAccount = options.currentAccount?.token
         ? options.currentAccount
-        : accountManager.getAccount(excludeEmails, upstreamModelOf(body))
+        : accountManager.getAccount(excludeEmails, model)
     const currentToken = currentAccount ? currentAccount.token : null
 
     if (!currentToken) {
+        // Since Qwen2API-0mj (2026-11-30): every account with a valid token is out of the request's model
+        // (account-rotator.js#quotaWaitMs) — the day's limit, met on each of them. The client gets the 429 of
+        // the quota with the wait, as it does when the limit is met in the answer: not a 503 without a wait,
+        // which an agent client retries at once against the same wall, once per account.
+        const quotaWaitMs = accountManager.quotaWaitMsFor(model)
+        if (quotaWaitMs !== null) {
+            const retryAfter = Math.max(1, Math.ceil(quotaWaitMs / 1000))
+            logger.warn(`模型 ${model || '*'} 的额度在所有可用账户上已用尽，最早 ${retryAfter} 秒后恢复`, 'REQUEST')
+            return {
+                status: false,
+                response: null,
+                message: `Today's limit of ${model || 'the model'} is reached on every account; ask again after Retry-After, or switch to another model`,
+                failure: { rateLimited: true, overloaded: false, status: 429, retryAfter }
+            }
+        }
         // 把具体原因（data.json 损坏 / 尚未初始化 / 没有账户）透传给客户端，
         // 否则调用方只能看到笼统的「Request failed」，排查要靠翻服务端日志
         const reason = accountManager.getUnavailableReason() || '无法获取有效的访问令牌'

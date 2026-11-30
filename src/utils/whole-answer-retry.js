@@ -74,14 +74,15 @@
  * handler (utils/upstream-error.js#noteDailyLimitNotice) and the error of the recognition is let out
  * as a DailyLimitNoticeError. Then the request is made once more from its start, and the account is
  * taken for the model again — so it is another account, one whose mark is not for this model — and
- * the client never learns there was a first one. What the notice's retry asks beyond the whole
- * retry's own conditions: that nothing reached the client (`spoken`), and
- * that the request is not bound to one account (`pinned`) — a request whose pictures were uploaded
+ * the client never learns there was a first one. It is asked on the whole retry's own conditions — the
+ * budget unspent, the request still young enough, the client there and told nothing — and on one more:
+ * that the request is not bound to one account (`pinned`), for a request whose pictures were uploaded
  * from an account's page cannot be served by another. It is the request's ONE retry, the same budget
  * the whole retry is: asked for a death or for the notice, there is no third request. A second notice,
  * on the account it switched to, is answered as the 429 it is, never a chain. A notice whose retry
- * could not even start, there being no other account for the model, is answered as that same 429 and
- * not as the refusal's 503.
+ * could not even start is answered as its refusal says: with no account left for the model, the request
+ * module's refusal is the 429 of the quota with the wait of the soonest mark (request.js#sendChatRequest);
+ * a retry refused for any other reason is answered as what it is.
  */
 
 const { logger } = require('./logger')
@@ -226,18 +227,16 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
     const [begunLine, deliveredLine] = streamed ? LINES.streamed : LINES.whole
     // Said once the retry is under way — for a death or for the notice: there is no third request.
     let spent = false
-    // The error of the notice the retry under way is for, kept for the 429 when its send is refused.
-    let lastNotice = null
 
     /**
-     * Whether the daily-limit notice gets this request asked again: its budget is unspent, no other
-     * retry was made for it already, the client is there, has been told nothing, and the request is
-     * not bound to one account.
-     * @param {DailyLimitNoticeError} notice
+     * Whether the daily-limit notice gets this request asked again: on the whole retry's own conditions
+     * — the budget unspent, the request still young enough, the client told nothing — and on one more,
+     * that the request is not bound to one account. Whether the client is gone is not asked here: `wants`
+     * and `run` read it first, as they do for a death.
      * @returns {boolean}
      */
-    const wantsNotice = (notice) => !spent && notice.dailyLimitRetried !== true && !gone() &&
-        spoken?.() !== true && pinned?.() !== true
+    const wantsNotice = () => !spent && spoken?.() !== true && pinned?.() !== true &&
+        clock() - startedAt < WHOLE_ANSWER_RETRY_BUDGET_MS
 
     /**
      * What a first attempt's death gets: the reason of the retry, CLIENT_LEFT — or null, and
@@ -263,12 +262,13 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
          * both nothing is the handler's to answer — `run` makes the request once more, or ends it
          * for the client that left. False for everything else, and then the handler answers as it
          * always did — a stream too once it has said something to its client.
-         * Since Qwen2API-0mj: true for the daily-limit notice while the request has its retry for it.
+         * Since Qwen2API-0mj: the same for the daily-limit notice — true while the request has its
+         * retry for it, and true when the client is gone, for the same reason.
          * @param {Error} error - As the read of the answer ended
          * @returns {boolean}
          */
         wants: (error) => error instanceof DailyLimitNoticeError
-            ? wantsNotice(error)
+            ? (gone() || wantsNotice())
             : !spent && judge({ broke: error }) !== null,
 
         /**
@@ -316,20 +316,21 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                     }
                 }
 
-                // Since Qwen2API-0mj (2026-11-30): the answer was the daily-limit notice. Asked again while
-                // the request has its retry for it; otherwise the notice's error goes back as it is, for
-                // the controller to answer the 429.
+                // Since Qwen2API-0mj (2026-11-30): the answer was the daily-limit notice. The client left:
+                // nothing is retried, nothing answered, and nothing of it is logged as a failure. Asked again
+                // while the request has its retry for it; otherwise the notice's error goes back as it is,
+                // for the controller to answer the 429.
                 if (failure.broke instanceof DailyLimitNoticeError) {
-                    if (!wantsNotice(failure.broke)) throw failure.broke
+                    if (gone()) return false
+                    if (!wantsNotice()) throw failure.broke
                     reason = DAILY_LIMIT
                     spent = true
-                    lastNotice = failure.broke
                     logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
                     continue
                 }
-                // The notice's retry could not start: no other account for the model, most likely. That is
-                // the notice's own 429, with its Retry-After — not the refusal's 503.
-                if (reason === DAILY_LIMIT && failure.refused) throw lastNotice
+                // A refusal is answered with what it says (refused, below) — on the notice's retry too: with no
+                // account left for the model the request module's refusal is the 429 of the quota, with the wait
+                // of the soonest mark; for any other reason it is what it is.
 
                 const verdict = reason ? null : judge(failure)
                 if (verdict === CLIENT_LEFT || (reason && gone())) return false

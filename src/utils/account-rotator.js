@@ -59,8 +59,9 @@ class AccountRotator {
    * @param {string[]} excludedEmails - Accounts already attempted in this request
    * @param {string|null} [model] - The upstream model the request is for, as the request body names
    *   it (after model-map and parserModel): an account whose quota mark is for ANOTHER model still
-   *   serves this one. Without a model an account with any mark in force is passed over, as before
-   *   (Qwen2API-0mj).
+   *   serves this one. Without a model, an account with a whole-account mark in force is passed over,
+   *   as before; a per-model mark does not keep it from a caller that names no model (Qwen2API-0mj,
+   *   _isAccountAvailable).
    * @returns {Object|null} 账户对象或 null
    */
   getNextAccount(excludedEmails = [], model = null) {
@@ -233,14 +234,15 @@ class AccountRotator {
 
   /**
    * 获取账户统计信息
-   * The quota fields are told without a model, so they are the careful ones (Qwen2API-0mj):
+   * Told without a model, so the careful ones (Qwen2API-0mj): an account with ANY quota mark in force is
+   * `available: false` here, and counted so, while it still serves the requests of its other models.
    * `quotaCooldownEndsAt` is the latest end among the marks in force — null without one — and
    * `quotaCooldowns` lists those marks, each with the model it is for (ALL_MODELS for the account).
    * @returns {Object} 统计信息
    */
   getStats() {
     const total = this.accounts.length
-    const available = this._getAvailableAccounts().length
+    const available = this.accounts.filter(account => this._isAccountAvailable(account, null, true)).length
     const inCooldown = total - available
     
     const usageStats = {}
@@ -252,7 +254,7 @@ class AccountRotator {
       usageStats[email] = {
         failures: this.failureCounts.get(email) || 0,
         lastUsed: this.lastUsedTimes.get(email) || null,
-        available: this._isAccountAvailable(account),
+        available: this._isAccountAvailable(account, null, true),
         lastErrorAt: this.lastErrorAt.get(email) || null,
         lastErrorCode: this.lastErrorCode.get(email) || null,
         cooldownEndsAt: cooldownStart ? cooldownStart + this.cooldownPeriod : null,
@@ -284,14 +286,18 @@ class AccountRotator {
   /**
    * 检查账户是否可用
    * @param {Object} account - 账户对象
-   * @param {string|null} [model] - The upstream model the account is wanted for (Qwen2API-0mj):
-   *   with one, only a mark for the whole account or for that model keeps it out; without one, any
-   *   mark in force does — a caller that names no model cannot be served by a half-cooled account
-   *   with any certainty. The five-minute cooldown for transport failures stays on the whole account.
+   * @param {string|null} [model] - The upstream model the account is wanted for (Qwen2API-0mj): a mark
+   *   for the whole account, or one for that model, keeps it out. Asked without a model, only the mark for
+   *   the whole account does: a caller that names no model — the catalog of models, the image and video
+   *   road — is served by an account that is out of a chat model's limit, as it was before the limit was
+   *   counted per model. (Otherwise, once every account met the notice for the model most asked for, those
+   *   callers would have had no account at all.) The five-minute cooldown for transport failures stays on
+   *   the whole account.
+   * @param {boolean} [anyMark] - The careful view of getStats: any mark in force keeps the account out
    * @returns {boolean} 是否可用
    * @private
    */
-  _isAccountAvailable(account, model = null) {
+  _isAccountAvailable(account, model = null, anyMark = false) {
     if (!this.isTokenValid(account.token)) {
       return false
     }
@@ -299,7 +305,8 @@ class AccountRotator {
     // 额度流放优先于一切：这个账户对上游来说今天已经没有配额，再选它就是白烧一轮。
     const quotaMarks = this._quotaMarksInForce(account.email)
     const wanted = quotaModelKey(model)
-    if (quotaMarks && (quotaMarks.has(ALL_MODELS) || wanted === ALL_MODELS || quotaMarks.has(wanted))) {
+    if (quotaMarks && (anyMark || quotaMarks.has(ALL_MODELS) ||
+        (wanted !== ALL_MODELS && quotaMarks.has(wanted)))) {
       return false
     }
 
@@ -316,6 +323,28 @@ class AccountRotator {
     }
 
     return true
+  }
+
+  /**
+   * Since Qwen2API-0mj (2026-11-30): every account with a valid token is kept out for `model` by a quota
+   * mark — for how long, at the least: the ms until the soonest of those marks ends. Null when some account
+   * with a valid token is not kept out by a quota mark (whatever else may keep it out), and when there is no
+   * such account at all: then a request that got no account did not get it for the quota's sake.
+   * @param {string|null} [model] - As getNextAccount takes it
+   * @returns {number|null}
+   */
+  quotaWaitMs(model = null) {
+    const wanted = quotaModelKey(model)
+    let soonest = null
+    for (const account of this.accounts) {
+      if (!this.isTokenValid(account.token)) continue
+      const marks = this._quotaMarksInForce(account.email)
+      if (!marks) return null
+      const until = marks.has(ALL_MODELS) ? marks.get(ALL_MODELS) : (wanted !== ALL_MODELS ? marks.get(wanted) : undefined)
+      if (until === undefined) return null
+      soonest = soonest === null ? until : Math.min(soonest, until)
+    }
+    return soonest === null ? null : Math.max(0, soonest - Date.now())
   }
 
   /**

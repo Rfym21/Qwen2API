@@ -848,9 +848,14 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       // A chat challenge keeps the history prefix: Qwen refused before reading it, the
       // prefix is not tied to an account (normal rotation reuses it across accounts too),
       // and re-uploading it on every challenge is what exhausts the parse budget.
+      // Since Qwen2API-0mj (2026-11-30): the daily-limit notice keeps it for the same reason —
+      // qwen answered without reading the history (14 prompt tokens against 1306 of an answer,
+      // measured live) —, as the switch of the other two roads keeps it.
       currentUpstreamOptions = {
         ...currentUpstreamOptions,
-        contextPrefixKey: challengeFailure ? currentUpstreamOptions.contextPrefixKey : null,
+        contextPrefixKey: challengeFailure || error instanceof DailyLimitNoticeError
+          ? currentUpstreamOptions.contextPrefixKey
+          : null,
         allowContextCompaction: false
       }
       const retryResponse = await sendBoundRequest(replayBody, {

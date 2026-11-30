@@ -114,6 +114,9 @@ const streamRes = () => ({
 before(async () => { await accountManager._initPromise })
 after(() => { accountManager.destroy() })
 
+/** Waits until the mark that ends at `ends` is over, by the rotator's own record — not by a guessed sleep; two seconds at most. */
+const untilAfter = ends => new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.max(0, ends - Date.now()) + 10)))
+
 // ===================================================================================
 describe('the rotator: a quota mark is for "account + model"', () => {
   const accounts = ['a', 'b', 'c'].map(name => ({ email: `${name}@x.io`, token: `t-${name}` }))
@@ -133,7 +136,8 @@ describe('the rotator: a quota mark is for "account + model"', () => {
 
     for (let count = 0; count < 6; count++) {
       assert.notEqual(rotator.getNextAccount([], MAX).email, 'a@x.io', 'not for the model that ran out')
-      assert.notEqual(rotator.getNextAccount([], PLUS).email, undefined)
+      const other = rotator.getNextAccount([], PLUS)
+      assert.ok(other && ['a@x.io', 'b@x.io', 'c@x.io'].includes(other.email), 'an account is taken for the other model')
     }
     // With the other two excluded, the model in question has nobody left — and no fallback to the marked one.
     assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io'], MAX), null)
@@ -160,19 +164,53 @@ describe('the rotator: a quota mark is for "account + model"', () => {
     assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io'], PLUS), null)
   })
 
-  it('asked without a model, an account with ANY mark in force is passed over — as before', () => {
-    // The caller that names no model (an upload, the image route) cannot be served by a half-cooled
-    // account with any certainty: for it nothing changed.
+  it('asked without a model, only a whole-account mark keeps the account out: a per-model mark does not', () => {
+    // The callers that name no model — the catalog of models, the image and video road — are served by an
+    // account that is out of a chat model's limit, as they were before the limit was counted per model.
+    // Otherwise, once every account met the notice for the model most asked for, they would have had no
+    // account at all (found by the second review of Qwen2API-0mj).
     const rotator = fresh()
     rotator.recordQuotaExhausted('a@x.io', null, MAX)
     for (let count = 0; count < 6; count++) {
-      assert.notEqual(rotator.getNextAccount().email, 'a@x.io')
+      assert.ok(rotator.getNextAccount(), 'an account is taken')
     }
-    assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io']), null)
+    rotator.recordQuotaExhausted('b@x.io', null, PLUS)
+    rotator.recordQuotaExhausted('c@x.io', null, 'a-third-model')
+    // Every account carries a mark for some model: a model-less caller is still served.
+    assert.ok(rotator.getNextAccount(), 'served: no whole-account mark')
+    // The careful view of getStats is as the task asks: any mark in force is cooldown there.
+    assert.equal(rotator.getStats().available, 0)
+    assert.equal(rotator.getStats().inCooldown, 3)
+    assert.equal(rotator.getStats().usageStats['a@x.io'].available, false)
+    // A whole-account mark keeps the account out of a model-less caller's way too.
+    rotator.recordQuotaExhausted('a@x.io')
+    rotator.recordQuotaExhausted('b@x.io')
+    rotator.recordQuotaExhausted('c@x.io')
+    assert.equal(rotator.getNextAccount(), null)
     assert.equal(rotator.getAccountByEmail('a@x.io'), null)
-    assert.equal(rotator.getAccountByEmail('a@x.io'), null)
-    assert.equal(rotator.getStats().available, 2, 'counted as unavailable, as it always was')
-    assert.equal(rotator.getStats().inCooldown, 1)
+  })
+
+  it('quotaWaitMs: how long every valid account is out for the model — the soonest of the marks; null while one serves, or with no valid account', () => {
+    const rotator = fresh()
+    assert.equal(rotator.quotaWaitMs(MAX), null, 'nobody is out')
+    rotator.recordQuotaExhausted('a@x.io', 600, MAX)
+    assert.equal(rotator.quotaWaitMs(MAX), null, 'two accounts still serve the model')
+    rotator.recordQuotaExhausted('b@x.io', 1200, MAX)
+    rotator.recordQuotaExhausted('c@x.io', 3600, MAX)
+    const wait = rotator.quotaWaitMs(MAX)
+    assert.ok(wait > 599 * 1000 && wait <= 600 * 1000, `the soonest of the marks: ${wait} ms`)
+    assert.equal(rotator.quotaWaitMs(PLUS), null, 'for another model they all serve')
+    assert.equal(rotator.quotaWaitMs(), null, 'and for a caller that names no model: two accounts have no whole-account mark')
+    rotator.recordQuotaExhausted('a@x.io')
+    rotator.recordQuotaExhausted('b@x.io')
+    rotator.recordQuotaExhausted('c@x.io')
+    const everyOne = rotator.quotaWaitMs()
+    assert.ok(everyOne > 0 && everyOne <= 3600 * 1000, `a whole-account mark on every account: the soonest of those — ${everyOne} ms`)
+    // With no valid token at all the quota keeps nobody out: a request that got no account did not get it for the quota's sake.
+    const none = new AccountRotator(() => false)
+    none.setAccounts(accounts)
+    for (const account of accounts) none.recordQuotaExhausted(account.email, null, MAX)
+    assert.equal(none.quotaWaitMs(MAX), null, 'every account marked, and not one with a valid token: not the quota’s doing')
   })
 
   it('the model key ignores case and edge whitespace', () => {
@@ -196,22 +234,21 @@ describe('the rotator: a quota mark is for "account + model"', () => {
 
   it('a second confirmation keeps the hour: the term is not doubled, 1 → 2 → 4', () => {
     const rotator = fresh()
-    const before = Date.now()
     rotator.recordQuotaExhausted('a@x.io', null, MAX)
     const again = Date.now()
     rotator.recordQuotaExhausted('a@x.io', null, MAX)
     const ends = rotator.getStats().usageStats['a@x.io'].quotaCooldownEndsAt
     assert.ok(ends >= again + 3600 * 1000 && ends <= again + 3600 * 1000 + 5000, 'one hour from the last confirmation, no more')
     assert.deepEqual(marksOf(rotator, 'a@x.io'), [MAX], 'one entry, not two')
-    assert.ok(before <= again)
   })
 
   it('a mark ends by time, and is dropped from the records', async () => {
     const rotator = fresh()
-    rotator.quotaCooldownPeriod = 5
+    rotator.quotaCooldownPeriod = 60
     rotator.recordQuotaExhausted('a@x.io', null, MAX)
-    assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io'], MAX), null)
-    await new Promise(resolve => setTimeout(resolve, 25))
+    const ends = rotator.getStats().usageStats['a@x.io'].quotaCooldowns[0].cooldownEndsAt
+    assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io'], MAX), null, 'in force')
+    await untilAfter(ends)
     assert.equal(rotator.getNextAccount(['b@x.io', 'c@x.io'], MAX).email, 'a@x.io', 'the quota comes back')
     assert.equal(rotator.quotaCooldownUntil.has('a@x.io'), false, 'and nothing is left behind')
     const record = rotator.getStats().usageStats['a@x.io']
@@ -219,10 +256,11 @@ describe('the rotator: a quota mark is for "account + model"', () => {
     assert.deepEqual(record.quotaCooldowns, [])
     // Only one of two marks ended: the other keeps the account out of its own model, and of nothing else.
     const other = fresh()
-    other.quotaCooldownPeriod = 5
+    other.quotaCooldownPeriod = 60
     other.recordQuotaExhausted('a@x.io', null, MAX)
     other.recordQuotaExhausted('a@x.io', 3600, PLUS)
-    await new Promise(resolve => setTimeout(resolve, 25))
+    const endsOfTheShort = Math.min(...other.getStats().usageStats['a@x.io'].quotaCooldowns.map(mark => mark.cooldownEndsAt))
+    await untilAfter(endsOfTheShort)
     assert.equal(other.getNextAccount(['b@x.io', 'c@x.io'], MAX).email, 'a@x.io')
     assert.equal(other.getNextAccount(['b@x.io', 'c@x.io'], PLUS), null)
     assert.deepEqual(other.getStats().usageStats['a@x.io'].quotaCooldowns.map(mark => mark.model), [PLUS])
@@ -434,6 +472,24 @@ describe('the old RateLimited path (the error frame, qwen’s 429) marks "accoun
     assert.equal(accountManager.getAccount([ACCOUNTS[0].email, ACCOUNTS[1].email, ACCOUNTS[2].email], PLUS).email, BURNED.email)
   })
 
+  it('a real token refresh — the record replaced, setAccounts and resetFailures, as the timer makes it — leaves the mark (acceptance 13)', async () => {
+    const rotator = accountManager.accountRotator
+    rotator.recordQuotaExhausted(ACCOUNTS[0].email, null, 'qwen-test')
+    const originalRefresh = accountManager.tokenManager.refreshToken
+    const originalSave = accountManager.dataPersistence.saveAccount
+    accountManager.tokenManager.refreshToken = async account => ({ ...account, token: `${account.token}-refreshed` })
+    accountManager.dataPersistence.saveAccount = async () => true
+    try {
+      assert.equal(await accountManager.refreshAccountToken(ACCOUNTS[0].email), true)
+    } finally {
+      accountManager.tokenManager.refreshToken = originalRefresh
+      accountManager.dataPersistence.saveAccount = originalSave
+    }
+    assert.equal(accountManager.getAccount([], 'qwen-test')?.email, ACCOUNTS[1].email, 'still out of the model’s rotation after the refresh')
+    assert.equal(accountManager.getAccount([], 'another-model')?.email, ACCOUNTS[0].email, 'and its other model still served')
+    assert.deepEqual([...(rotator.quotaCooldownUntil.get(ACCOUNTS[0].email)?.keys() || [])], ['qwen-test'])
+  })
+
   it('recordFailedAccount carries the model to the mark', () => {
     watchMarks()
     let caught = null
@@ -470,7 +526,8 @@ describe('the account is taken for the request’s model', () => {
     assert.equal(accountManager.getAccount([], 'qwen-test').email, accounts[1].email)
     assert.equal(accountManager.getAccount([], 'another-model').email, accounts[0].email)
     assert.equal(accountManager.getAccount([], 'a-third-model').email, accounts[2].email, 'the one with no mark at all goes first')
-    assert.equal(accountManager.getAccount([accounts[2].email]), null, 'without a model, any mark in force keeps both out')
+    assert.equal(accountManager.getAccount([accounts[2].email])?.email, accounts[0].email,
+      'without a model the per-model marks keep nobody out: the first of the list, as before the marks')
   })
 
   it('sendChatRequest takes the account for the body’s model, before anything is sent', async () => {
@@ -618,10 +675,11 @@ describe('statuses: told without a model — careful — and the old fields wher
 
   it('once the mark has ended it is gone from the status', async () => {
     await withAccounts(async read => {
-      accountManager.accountRotator.quotaCooldownPeriod = 5
+      accountManager.accountRotator.quotaCooldownPeriod = 60
       accountManager.accountRotator.recordQuotaExhausted(accounts[2].email, null, MAX)
+      const ends = accountManager.accountRotator.getStats().usageStats[accounts[2].email].quotaCooldowns[0].cooldownEndsAt
       assert.equal(byEmail(await read(), accounts[2].email).status.kind, 'cooldown')
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await untilAfter(ends)
       const status = byEmail(await read(), accounts[2].email).status
       assert.deepEqual(status.quotaCooldowns, [])
       assert.notEqual(status.kind, 'cooldown')

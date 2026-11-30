@@ -479,6 +479,9 @@ test('the shapes it reads are the shapes the code prints', () => {
         [read('src/controllers/anthropic.js'), 'Anthropic 流式日限额静默重试 (${DAILY_LIMIT_RETRY_LOG})'],
         [read('src/controllers/anthropic.js'), 'Anthropic 流式日限额静默重试成功 (${DAILY_LIMIT_RETRY_LOG}_ok)'],
         [read('src/utils/openai-agent-runtime.js'), "${error.code}${error instanceof DailyLimitNoticeError ? ` (${DAILY_LIMIT_RETRY_LOG})` : ''}; retrying with a different healthy account"],
+        [read('src/utils/request.js'), ' 的额度在所有可用账户上已用尽，最早 '],
+        [read('src/utils/account-rotator.js'), '额度已耗尽，该模型暂停轮询 ${'],
+        [read('src/utils/account-rotator.js'), '`账户 ${email} 额度已耗尽，暂停轮询 ${'],
         // Since Qwen2API-j5f (2026-11-28): the lines of 27.11, and the limits its thresholds come from.
         [read('src/controllers/chat.image.video.js'), "logger.error('图片/视频主流程异常', 'CHAT', '', buildAxiosErrorLog(error))"],
         [read('src/controllers/chat.image.video.js'), "logger.error('OpenAI 图片生成端点处理失败', 'CHAT', '', error)"],
@@ -643,12 +646,19 @@ test('the daily-limit notice is counted — seen, and switched away from inside 
         appLine(1, 'WARN', 'ANTHROPIC', '⚠️ Anthropic 流式日限额静默重试 (daily_limit_retry)：换一个该模型可用的账户重发本轮'),
         appLine(1, 'INFO', 'ANTHROPIC', '📝 Anthropic 流式日限额静默重试成功 (daily_limit_retry_ok)：另一账户答复了本轮，客户端未见限额通知'),
         appLine(2, 'WARN', 'UPSTREAM', '⚠️ Qwen 日限额通知 (daily_limit_notice)：账户 two@example.invalid 的模型 qwen3.7-plus 今日额度已用尽，该模型暂停轮询 60 分钟'),
-        appLine(2, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: RateLimited (daily_limit_retry); retrying with a different healthy account'),
+        appLine(2, 'WARN', 'AGENT', '⚠️ Agent attempt 1/3: insufficient_quota (daily_limit_retry); retrying with a different healthy account'),
         appLine(2, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: daily_limit_notice)'),
-        appLine(2, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)')
+        appLine(2, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: daily_limit_notice)'),
+        // What the rotator says as it marks, and what the request module says when no account is left for the model.
+        appLine(1, 'WARN', 'ACCOUNT', '⚠️ 账户 one@example.invalid 模型 qwen3.8-max 额度已耗尽，该模型暂停轮询 60 分钟'),
+        appLine(2, 'WARN', 'ACCOUNT', '⚠️ 账户 two@example.invalid 额度已耗尽，暂停轮询 60 分钟'),
+        appLine(3, 'WARN', 'REQUEST', '⚠️ 模型 qwen3.8-max 的额度在所有可用账户上已用尽，最早 3599 秒后恢复')
     ]
     const report = watch.summarize(lines)
     assert.equal(report.counts.get('app.dailyLimitNotice'), 2)
+    assert.equal(report.counts.get('app.quotaMarked.model'), 1)
+    assert.equal(report.counts.get('app.quotaMarked.account'), 1)
+    assert.equal(report.counts.get('app.dailyLimitExhausted'), 1)
     assert.equal(report.counts.get('app.dailyLimitRetry.stream'), 1)
     assert.equal(report.counts.get('app.dailyLimitRetry.stream.delivered'), 1)
     assert.equal(report.counts.get('app.dailyLimitRetry.agent'), 1)

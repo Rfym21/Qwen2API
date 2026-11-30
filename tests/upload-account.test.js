@@ -336,3 +336,51 @@ describe('/v1/images/edits: the picture to edit', () => {
     assert.equal(generations[0].account, FIRST)
   })
 })
+
+// Since Qwen2API-0mj (2026-11-30): the account of a picture request is taken for the request's model — the
+// chat is made on it too. An account out of THIS model's limit is left for another; one out of another
+// model's limit uploads as before. Without this, the picture went up from the account the rotator would
+// take regardless, and the chat for that model met the limit again on it.
+describe('a picture request: the account is taken for the request’s model', () => {
+  const pictureOf = () => `data:image/png;base64,${Buffer.from(`picture ${++pictures}`).toString('base64')}`
+  const withPicture = () => ({ model: MODEL, messages: [{ role: 'user', content: [
+    { type: 'image_url', image_url: { url: pictureOf() } },
+    { type: 'text', text: 'What is on it?' }
+  ] }] })
+  const anthropicWithPicture = () => ({ model: MODEL, max_tokens: 32, messages: [{ role: 'user', content: [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from('anthropic picture').toString('base64') } },
+    { type: 'text', text: 'What is on it?' }
+  ] }] })
+
+  it('/v1/chat/completions: the account the rotator would take is out of this model’s limit — the picture is uploaded, and the chat made, on another', async () => {
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, MODEL)
+    const { req, res } = await throughMiddleware(withPicture())
+
+    await handleChatCompletion(req, res)
+
+    assert.deepEqual(uploads.map(call => call.account.email), [SECOND.email], 'not from the account out of the model')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].options.currentAccount, SECOND, 'the chat is made on the account the picture was uploaded from')
+  })
+
+  it('/v1/chat/completions: out of ANOTHER model’s limit — uploaded on it, as before', async () => {
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, 'another-model')
+    const { req, res } = await throughMiddleware(withPicture())
+
+    await handleChatCompletion(req, res)
+
+    assert.deepEqual(uploads.map(call => call.account.email), [FIRST.email])
+    assert.equal(sent[0].options.currentAccount, FIRST)
+  })
+
+  it('/v1/messages: the same, through its own request builder', async () => {
+    accountManager.accountRotator.recordQuotaExhausted(FIRST.email, null, MODEL)
+    const res = bunResponse()
+
+    await handleAnthropicMessages(liveRequest({ body: anthropicWithPicture() }), res)
+
+    assert.deepEqual(uploads.map(call => call.account.email), [SECOND.email], 'not from the account out of the model')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].options.currentAccount, SECOND)
+  })
+})

@@ -154,7 +154,8 @@ const isRateLimitError = (error) => {
   // (el failover dentro de la peticion, la marca de cuenta agotada, el registro de fallos).
   if (Number(error.response?.status) === 429) return true;
   const code = String(error.code || '').toLowerCase();
-  if (code === RATE_LIMIT_CODE.toLowerCase() || code === QUOTA_LIMIT_CODE) return true;
+  // The native code of the wire is a quota's too: the daily-limit notice travels under it (Qwen2API-0mj).
+  if (code === RATE_LIMIT_CODE.toLowerCase() || code === QUOTA_LIMIT_CODE || code === RATE_LIMIT_OPENAI_TYPE) return true;
   return RATE_LIMIT_MESSAGE_RE.test(String(error.publicMessage || error.message || ''));
 };
 
@@ -375,11 +376,12 @@ const DAILY_LIMIT_COOLDOWN_SECONDS = 60 * 60;
  * The error the notice becomes once it is read off an answer, so that every catch that already knows
  * the quota — a 429 `insufficient_quota` / `rate_limit_error` with its Retry-After, the account out of
  * rotation, the agent's switch to another account — knows this one too. The message is the notice
- * itself: it is what qwen said.
+ * itself: it is what qwen said. The code is the wire's native `insufficient_quota`, so that the client
+ * reads the same code whichever catch answered — the handler's or the controller's.
  */
 class DailyLimitNoticeError extends UpstreamResponseError {
   constructor() {
-    super(DAILY_LIMIT_NOTICE, RATE_LIMIT_CODE, { waitHours: DAILY_LIMIT_COOLDOWN_SECONDS / 3600 });
+    super(DAILY_LIMIT_NOTICE, RATE_LIMIT_OPENAI_TYPE, { waitHours: DAILY_LIMIT_COOLDOWN_SECONDS / 3600 });
     this.name = 'DailyLimitNoticeError';
     this.dailyLimitNotice = true;
   }
@@ -392,10 +394,9 @@ const DAILY_LIMIT_RETRY_LOG = 'daily_limit_retry';
 /**
  * An answer turned out to be the daily-limit notice: the pair "account + model" goes out of rotation
  * for DAILY_LIMIT_COOLDOWN_SECONDS, one line is left in the log under a name that does not change
- * (DAILY_LIMIT_NOTICE_LOG), and the error is given back to be thrown. The error names the account that
- * gave the answer (failedAccountEmail, the field recordFailedAccount sets) and says the failure was
- * recorded: a catch that answers it attributes it to THAT account — not to the one the request began
- * on, which matters when the answer came from a round of the handler's own, on another account.
+ * (DAILY_LIMIT_NOTICE_LOG), and the error is given back to be thrown. The error says the failure was
+ * recorded (accountFailureRecorded): a catch that answers it marks nobody again, and so the pair is
+ * marked once — by the account that gave the answer, whatever round of the handler's it came from.
  *
  * The require is perezoso, as in noteRateLimitedAccount: account.js starts timers as it loads.
  * @param {{email?: string}|null} [account] - The account that gave the answer
@@ -411,7 +412,6 @@ const noteDailyLimitNotice = (account, model = null) => {
   );
   const error = new DailyLimitNoticeError();
   if (!email) return error;
-  error.failedAccountEmail = email;
   try {
     require('./account.js').recordAccountQuotaExhausted(email, DAILY_LIMIT_COOLDOWN_SECONDS, model);
     error.accountFailureRecorded = true;
@@ -451,19 +451,21 @@ const assertAnswerIsNotDailyLimitNotice = (answer, reasoning, account, model = n
  *
  * Whitespace alone is never held. A piece that is nothing but whitespace goes out at once, where it
  * came — an answer that opens with a line break keeps it in front of what follows it, a tool call or a
- * block, as it always did — and the watch stays on for the words after it.
+ * block, as it always did, whatever the round does with its text afterwards — and the watch stays on
+ * for the words after it. The price is known: a line break in front of the notice commits the stream,
+ * and that notice is marked and answered with the error, not asked again. The notice was only ever seen
+ * starting with its first word.
  *
  * The hold lasts while the text is a start of the notice and no longer. Nothing here keeps time: an
  * answer that stalls right after "You've" is held until it goes on or ends, as it is.
  *
- * @returns {{ push(text: string): string|null, release(): string, end(): { notice: boolean, held: string } }}
+ * @returns {{ push(text: string): string|null, commit(): string, end(): { notice: boolean, held: string } }}
  *   push — one piece of the answer's text: null while it is held; or everything to write now — what was
  *   held and the piece itself — once it is not the notice's start, from when on the watch is off and
- *   every piece comes back as it went in. release — something of another kind is about to be written
- *   before the answer's text goes on: what was held comes back now, in order, and the watch is off;
- *   with nothing held it decides nothing, and the watch stays on.
- *   end — the answer is over: `notice` true when what was held is the notice (and nothing is to be
- *   written), else false with `held` the text still held back.
+ *   every piece comes back as it went in. commit — a block of another kind is about to open before the
+ *   answer's text goes on: what was held comes back now, in order, and the watch stays on.
+ *   end — the answer is over: `notice` true when what was held is the notice, and `held` that text
+ *   either way — to write when it is not the notice, never when it is.
  */
 const createDailyLimitNoticeWatch = () => {
   let held = '';
@@ -487,10 +489,7 @@ const createDailyLimitNoticeWatch = () => {
       held = '';
       return out;
     },
-    release() {
-      // With nothing held it decides nothing: the watch stays on for the text that is still to come.
-      if (held === '') return '';
-      watching = false;
+    commit() {
       const out = held;
       held = '';
       return out;
@@ -499,8 +498,7 @@ const createDailyLimitNoticeWatch = () => {
       const out = held;
       held = '';
       watching = false;
-      const notice = isDailyLimitNotice(out);
-      return { notice, held: notice ? '' : out };
+      return { notice: isDailyLimitNotice(out), held: out };
     }
   };
 };

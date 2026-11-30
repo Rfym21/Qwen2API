@@ -649,8 +649,8 @@ class Account {
      * @param {string[]} excludedEmails - 本次请求里已经用过的账户，轮换器跳过它们
      * @param {string|null} [model] - The upstream model the request is for, as its body names it:
      *   since Qwen2API-0mj (2026-11-30) the quota mark is for "account + model", so an account out
-     *   of another model's limit is still taken. Without a model, an account with any mark in
-     *   force is passed over, as before.
+     *   of another model's limit is still taken. Without a model, an account with a whole-account
+     *   mark in force is passed over, as before; a per-model mark does not keep it out.
      * @returns {Object|null} 账户对象或 null
      */
     getAccount(excludedEmails = [], model = null) {
@@ -665,11 +665,25 @@ class Account {
         }
 
         const account = this.accountRotator.getNextAccount(excludedEmails, model)
-        if (!account) {
+        // Since Qwen2API-0mj (2026-11-30): "every token is out of this model's limit" is not a fault of the
+        // service, and it repeats with every request of that model until the first mark ends — the request
+        // module says it, as a warn, with the wait (utils/request.js#sendChatRequest). Anything else that
+        // leaves no account is the error it always was.
+        if (!account && this.accountRotator.quotaWaitMs(model) === null) {
             logger.error('所有账户令牌都不可用', 'ACCOUNT')
         }
 
         return account
+    }
+
+    /**
+     * Since Qwen2API-0mj (2026-11-30): how long every account with a valid token is still kept out for the
+     * model by a quota mark, in ms — null when the quota keeps no account out (account-rotator.js#quotaWaitMs).
+     * @param {string|null} [model] - The upstream model of the request
+     * @returns {number|null}
+     */
+    quotaWaitMsFor(model = null) {
+        return this.accountRotator.quotaWaitMs(model)
     }
 
     /**

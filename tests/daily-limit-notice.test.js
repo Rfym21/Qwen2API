@@ -51,9 +51,9 @@ const requestModule = require('../src/utils/request.js')
 let upstreamPlan = []
 requestModule.sendChatRequest = async (_body, options = {}) => {
   const next = upstreamPlan.shift()
-  if (!next) return { status: false, response: null, message: 'offline test: no more answers planned' }
+  if (!next) return { status: false, response: null, message: "Today's limit of the model is reached on every account; ask again after Retry-After, or switch to another model", failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: 3600 } }
   if (next.account?.email && Array.isArray(options.excludeEmails) && options.excludeEmails.includes(next.account.email)) {
-    return { status: false, response: null, message: 'offline test: no alternative account' }
+    return { status: false, response: null, message: "Today's limit of the model is reached on every account; ask again after Retry-After, or switch to another model", failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: 3600 } }
   }
   return { status: true, response: next.stream(), currentAccount: next.account }
 }
@@ -260,6 +260,9 @@ describe('what a recognition leaves behind: the mark, the line', () => {
     })
     const named = lines().filter(line => line.includes(`(${DAILY_LIMIT_NOTICE_LOG})`))
     assert.equal(named.length, 1, `one line per recognition, got ${named.length}`)
+    // The rotator's own line as it marks — once too: the error says the failure was recorded, so no catch
+    // marks the pair a second time.
+    assert.equal(lines().filter(line => line.includes('额度已耗尽，该模型暂停轮询 60 分钟')).length, 1, lines().join(' | '))
     assert.match(named[0], new RegExp(`^Qwen 日限额通知 \\(${DAILY_LIMIT_NOTICE_LOG}\\)：账户 ${FIRST.email.replace(/[.]/g, '\\.')} 的模型 ${MAX} 今日额度已用尽，该模型暂停轮询 60 分钟$`))
     assert.deepEqual(modelsMarked(FIRST.email), [MAX])
     assert.deepEqual(modelsMarked(SECOND.email), [])
@@ -458,6 +461,9 @@ describe('/v1/chat/completions with a stream: the notice is held back, never sho
     for (const pieces of [[NOTICE], [NOTICE.slice(0, 40), NOTICE.slice(40, 90), NOTICE.slice(90)]]) {
       assert.equal(pieces.join(''), NOTICE)
       accountManager.accountRotator.reset()
+      const lines = await withLogs(() => run(noticeStream(pieces).frames))
+      // The pair is marked once: the recognition did it, and the catch marks nobody again.
+      assert.equal(lines().filter(line => line.includes('额度已耗尽，该模型暂停轮询 60 分钟')).length, 1, lines().join(' | '))
       const res = await run(noticeStream(pieces).frames)
       // Nothing was written while the text could still be the notice, so the response was still free:
       // a real 429, not an error frame inside a 200 that already showed the notice. The message of the
@@ -519,7 +525,9 @@ describe('/v1/messages: 429 rate_limit_error where a 200 with the notice was', (
       assert.equal(res.statusCode, 429)
       assert.equal(res.body.type, 'error')
       assert.equal(res.body.error.type, 'rate_limit_error')
-      assert.equal(res.body.error.message, NOTICE)
+      // The second request found no account for the model: the 429 is the request module's refusal, said as what
+      // it is — not the notice's text, which is the answer of one account.
+      assert.match(res.body.error.message, /reached on every account/)
       assert.equal(String(res.headers['Retry-After']), String(HOUR))
       assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
     }
@@ -532,6 +540,29 @@ describe('/v1/messages: 429 rate_limit_error where a 200 with the notice was', (
     assert.equal(res.statusCode, 429)
     assert.equal(res.body.error.type, 'rate_limit_error')
     assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
+  })
+
+  it('the notice in the reasoning channel, with no text after it — without a stream and with one', async () => {
+    // Never seen live — the notice came as text — but an answer that is nothing but the notice is the same
+    // wall whichever channel carried it.
+    for (const stream of [false, true]) {
+      accountManager.accountRotator.reset()
+      upstreamPlan = [planned(FIRST, [thinkFrame(NOTICE), stopFrame(), done])]
+      const res = stream ? streamRes() : jsonRes()
+      await handleAnthropicMessages(request(stream), res)
+      if (stream) {
+        // The reasoning was shown as it came: no switch; the quota's event ends the stream.
+        const events = anthropicEvents(res.output)
+        assert.ok(events.some(item => item.event === 'content_block_delta' && item.data.delta?.type === 'thinking_delta'))
+        const errors = events.filter(item => item.event === 'error')
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0].data.error.type, 'rate_limit_error')
+      } else {
+        assert.equal(res.statusCode, 429)
+        assert.equal(res.body.error.type, 'rate_limit_error')
+      }
+      assert.deepEqual(modelsMarked(FIRST.email), [PLUS], stream ? 'stream' : 'no stream')
+    }
   })
 
   it('the mark is for the upstream model: the mode suffix is cut in the request builder', async () => {

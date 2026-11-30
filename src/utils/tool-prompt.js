@@ -2165,6 +2165,7 @@ const parseToolCallsFromText = (fullText, options = {}) => {
  *   push: (chunk: string) => { textDelta: string, recoveredText: string, completedCalls: Array<Object> },
  *   flush: () => { textDelta: string, recoveredText: string, completedCalls: Array<Object> },
  *   hasPendingCall: () => boolean,
+ *   hasPendingText: () => boolean,
  *   hasEmittedAnyCall: () => boolean
  * }} 解析器实例
  */
@@ -2733,6 +2734,10 @@ const createToolCallStreamParser = (options = {}) => {
     push,
     flush,
     hasPendingCall: () => inToolCall,
+    // Since Qwen2API-0mj (2026-11-30): text held back that is more than whitespace — the start of something
+    // the parser has not made up its mind about. Whoever reads the round's text as a whole (the daily-limit
+    // notice of anthropic.js) knows by it that the answer goes on past what it has seen.
+    hasPendingText: () => /\S/.test(pendingText),
     hasEmittedAnyCall: () => emittedCallCount > 0,
     hasParseError: () => errors.length > 0,
     getErrors: () => [...errors],

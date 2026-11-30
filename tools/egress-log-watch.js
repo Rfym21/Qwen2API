@@ -565,8 +565,10 @@ function readAppLine(report, level, message, at) {
     } else if (message.includes('(daily_limit_notice)：账户')) {
         // qwen answered a request with the daily-limit notice of a model (Qwen2API-0mj; src/utils/upstream-error.js
         // #noteDailyLimitNotice): the pair "account + model" went out of rotation for an hour. Counted, and no
-        // complaint — the limit is qwen's, and the request was asked again on another account or answered 429.
-        // The account on the line goes nowhere. The retry of a whole answer or of a stream for it is counted with
+        // complaint of this line's own — the limit is qwen's, and the request was asked again on another account
+        // where it could be. The account on the line goes nowhere. The 429 a client gets where it could not be
+        // is still counted, and said, as a failed answer by the line of the handler that answered it — as the
+        // old quota frame's 429 is. The retry of a whole answer or of a stream for the notice is counted with
         // the others, by its reason (daily_limit_notice); the two lines below are the switches the Anthropic
         // stream and the agent runtime make inside a turn, where the request is not made from its start.
         bump(report, 'app.dailyLimitNotice')
@@ -576,6 +578,18 @@ function readAppLine(report, level, message, at) {
         bump(report, 'app.dailyLimitRetry.stream')
     } else if (/\(daily_limit_retry\); retrying with a different healthy account$/.test(message)) {
         bump(report, 'app.dailyLimitRetry.agent')
+    } else if (message.includes(' 的额度在所有可用账户上已用尽，最早 ')) {
+        // Every account with a valid token is out of the request's model (Qwen2API-0mj; src/utils/request.js
+        // #sendChatRequest): the client got a 429 with the wait of the soonest mark. Counted, and no complaint
+        // of this line's own — the limit is qwen's. The account goes nowhere: there is none on the line.
+        bump(report, 'app.dailyLimitExhausted')
+    } else if (/^账户 \S+ 模型 \S+ 额度已耗尽，该模型暂停轮询 \d+ 分钟$/.test(message)) {
+        // The rotator put the pair "account + model" out of rotation (Qwen2API-0mj; src/utils/account-rotator.js
+        // #recordQuotaExhausted): once per mark, after the line of the recognition. The account goes nowhere.
+        bump(report, 'app.quotaMarked.model')
+    } else if (/^账户 \S+ 额度已耗尽，暂停轮询 \d+ 分钟$/.test(message)) {
+        // The same for the whole account — the old quota frame and qwen's 429 where no model is known.
+        bump(report, 'app.quotaMarked.account')
     } else if (level === 'ERROR' || level === 'WARN') {
         bump(report, `app.unclassified.${level}`)
         // What the message is, without the account in it: a log owes nobody those.
