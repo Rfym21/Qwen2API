@@ -71,6 +71,7 @@ const {
   isWafChallengeError,
   noteRateLimitedAccount,
   unclassifiedFailure,
+  upstreamModelOf,
   RATE_LIMIT_ANTHROPIC_TYPE,
   UpstreamResponseError
 } = require('../utils/upstream-error.js');
@@ -1745,7 +1746,8 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       const failedEmail = ctx.currentAccount?.email || null;
       // Cuota: pausa la cuenta antes de sortear otra. Transporte: solo anota el email; un
       // cierre a mitad de stream no es culpa de la cuenta y no debe acercarla al cooldown.
-      recordFailedAccount(e, ctx.currentAccount);
+      // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.
+      recordFailedAccount(e, ctx.currentAccount, upstreamModelOf(requestBody));
       let retryResp = null;
       try {
         await withPing(async () => {
@@ -2723,7 +2725,10 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
 const handleAnthropicMessages = async (req, res) => {
   // Fuera del try a proposito: el catch necesita saber QUE cuenta sirvio la peticion para
   // poder sacarla de la rotacion cuando el fallo es "sin cuota". Dentro del bloque no la ve.
-  let currentAccount = null;
+    let currentAccount = null;
+    // Since Qwen2API-0mj (2026-11-30): the upstream model of the request, for the quota mark the catch
+    // below writes — "account + model". Known once the body is built; null before and for a request that names none.
+    let quotaModel = null;
   // Tambien fuera: el catch decide si olvidar un prefijo de historial reutilizado.
   let upstreamResp = null;
   let contextPrefixKey = null;
@@ -2757,6 +2762,7 @@ const handleAnthropicMessages = async (req, res) => {
 
     const built = await buildInternalRequest(req.body || {}, client);
     const { body, hasTools, historyToolCalls, toolChoice, allowedToolNames, toolSchemas, model } = built;
+    quotaModel = upstreamModelOf(body);
     contextPrefixKey = built.contextPrefixKey || null;
 
     // Sin tools el contexto puede compactarse si el adjunto falla; con tools NO: un agente
@@ -2867,7 +2873,8 @@ const handleAnthropicMessages = async (req, res) => {
     if (!error?.accountFailureRecorded) {
       noteRateLimitedAccount(
         error,
-        error?.failedAccountEmail ? { email: error.failedAccountEmail } : currentAccount
+        error?.failedAccountEmail ? { email: error.failedAccountEmail } : currentAccount,
+        quotaModel
       );
     }
     // Un prefijo de historial reutilizado pudo ser la causa (file_id que Qwen ya no

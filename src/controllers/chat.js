@@ -21,7 +21,8 @@ const {
     isWafChallengeError,
     noteRateLimitedAccount,
     unclassifiedFailure,
-    openAIErrorShape
+    openAIErrorShape,
+    upstreamModelOf
 } = require('../utils/upstream-error.js')
 const { runOpenAIAgentTurn } = require('../utils/openai-agent-runtime.js')
 
@@ -427,7 +428,7 @@ const handleOpenAIAgentStream = async (
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
-            noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount)
+            noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount, upstreamModelOf(requestBody))
         }
         // Solo el chat challenge y la cuota salen como status real sin compromiso previo; el
         // resto conserva el frame de error de siempre (no un 5xx que los SDK reintentan).
@@ -561,7 +562,7 @@ const handleOpenAIAgentNonStream = async (
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('OpenAI 非流式 Agent 回合处理失败', 'AGENT', '', error)
         if (!error.accountFailureRecorded) {
-            noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount)
+            noteRateLimitedAccount(error, error.failedAccountEmail ? { email: error.failedAccountEmail } : options.currentAccount, upstreamModelOf(requestBody))
         }
         writeOpenAIHttpError(res, upstreamErrorShape(error, '上游 Agent 回合处理失败'))
         return
@@ -930,7 +931,7 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
         // upstreamErrorShape (la misma que el modo agente).
         const failure = describeUpstreamFailure(error, 502, 503)
         const shape = upstreamErrorShape(error, '上游流式传输失败', 'upstream_stream_error')
-        noteRateLimitedAccount(error, options.currentAccount)
+        noteRateLimitedAccount(error, options.currentAccount, upstreamModelOf(requestBody))
         if (res.headersSent) {
             if (!res.writableEnded) {
                 writeOpenAIStreamError(
@@ -1227,7 +1228,7 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
         // the request still has its retry. Every other failure is answered here, as before.
         if (options.wholeAnswerRetry?.wants(error)) throw error
         logger.error('非流式聊天处理错误', 'CHAT', '', error)
-        noteRateLimitedAccount(error, options.currentAccount)
+        noteRateLimitedAccount(error, options.currentAccount, upstreamModelOf(requestBody))
         if (!res.headersSent) writeOpenAIHttpError(res, upstreamErrorShape(error, '上游响应处理失败'))
     }
 }

@@ -12,7 +12,7 @@ const { mergeUpstreamUsage } = require('./precise-tokenizer.js')
 const { createUpstreamDeltaNormalizer, createClientToolNamePredicate } = require('./chat-helpers.js')
 const {
   assertNoUpstreamFailure, UpstreamResponseError, isRateLimitError, isWafChallengeError,
-  openAIErrorShape, unclassifiedFailure
+  openAIErrorShape, unclassifiedFailure, upstreamModelOf
 } = require('./upstream-error.js')
 const { recordFailedAccount, createAccountReplayBody } = require('./agent-account-failover.js')
 const {
@@ -774,7 +774,7 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
     try {
       return await requestSender(body, { ...upstreamOptions, currentAccount })
     } catch (error) {
-      recordFailedAccount(error, currentAccount)
+      recordFailedAccount(error, currentAccount, upstreamModelOf(retryBaseBody))
       throw error
     }
   }
@@ -807,7 +807,8 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       })
     } catch (error) {
       if (!(error instanceof UpstreamResponseError)) throw error
-      recordFailedAccount(error, currentAccount)
+      // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.
+      recordFailedAccount(error, currentAccount, upstreamModelOf(retryBaseBody))
       const quotaFailure = isRateLimitError(error)
       const challengeFailure = isWafChallengeError(error)
       const replayBody = (quotaFailure || challengeFailure) && !deliveredOutput
@@ -819,7 +820,9 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
         throw error
       }
 
-      const replacementAccount = require('./account.js').getAccount([...attemptedAccounts])
+      // Since Qwen2API-0mj (2026-11-30): taken for the request's model — an account whose quota mark is
+      // for another model is a healthy replacement for this request.
+      const replacementAccount = require('./account.js').getAccount([...attemptedAccounts], upstreamModelOf(replayBody))
       if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) throw error
       attemptedAccounts.add(replacementAccount.email)
       if (challengeFailure) challengeFailovers += 1

@@ -41,6 +41,10 @@ function getAccountCliState(account, rotatorRecord = {}, now = Date.now()) {
   const lastErrorCode = rotatorRecord.lastErrorCode || null
   const cliUnavailableReason = account.cli_unavailable_reason || null
   const cli = getCliAvailability(account)
+  // Since Qwen2API-0mj (2026-11-30): the quota marks in force (account-rotator.js#getStats), each with
+  // the model it is for — '*' is the whole account. Told without a model, as `kind` is: an account
+  // cooled for one model is `cooldown` here while its other models still serve.
+  const quotaCooldowns = Array.isArray(rotatorRecord.quotaCooldowns) ? rotatorRecord.quotaCooldowns : []
 
   let kind = 'active'
   if (cooldownEndsAt && now < cooldownEndsAt) {
@@ -61,7 +65,8 @@ function getAccountCliState(account, rotatorRecord = {}, now = Date.now()) {
       cooldownEndsAt,
       lastErrorAt,
       lastErrorCode,
-      cliUnavailableReason
+      cliUnavailableReason,
+      quotaCooldowns
     }
   }
 }

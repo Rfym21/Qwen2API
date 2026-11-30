@@ -334,6 +334,20 @@ const openAIErrorShape = (failure, message, fallbackCode = 'upstream_error') => 
 };
 
 /**
+ * The upstream model a request is for, read off the body that was sent: `model`, which is the name
+ * after model-map and parserModel (chat-middleware.js#processRequestBody, anthropic.js#buildInternalRequest)
+ * — the one qwen was asked, with no mode suffix left. It is the key of an account's quota mark
+ * (Qwen2API-0mj, 2026-11-30): the limit is counted per model, so the mark is too. The name in the
+ * ANSWER is never read for it — a stream may not carry one.
+ * @param {{model?: unknown}} body - The request body as it goes upstream
+ * @returns {string|null} The model, or null when the body names none
+ */
+const upstreamModelOf = (body) => {
+  const model = body?.model;
+  return typeof model === 'string' && model.trim() ? model : null;
+};
+
+/**
  * Denuncia la cuenta que se quedo sin cuota, para que la rotacion deje de elegirla.
  *
  * Existe aqui, junto al clasificador, porque los dos controladores son gemelos y esto
@@ -345,16 +359,20 @@ const openAIErrorShape = (failure, message, fallbackCode = 'upstream_error') => 
  * El require es perezoso: account.js arranca temporizadores al cargarse y no debe
  * entrar en la cadena de carga de este modulo, que no arranca ninguno (el unico estado
  * que guarda es el cortacircuitos del chat challenge, mas abajo).
+ *
+ * Since Qwen2API-0mj (2026-11-30) the mark is for the pair "account + model" where the caller
+ * knows the model (the sent body names it), and for the whole account where it does not — as before.
  * @param {unknown} error - Error capturado en el controlador
  * @param {{email?: string}|null} [account] - Cuenta que sirvio la peticion
+ * @param {string|null} [model] - The upstream model of the request (upstreamModelOf)
  * @returns {boolean} true si se marco la cuenta
  */
-const noteRateLimitedAccount = (error, account) => {
+const noteRateLimitedAccount = (error, account, model = null) => {
   if (!isRateLimitError(error)) return false;
   const email = account?.email;
   if (!email) return false;
   try {
-    require('./account.js').recordAccountQuotaExhausted(email, rateLimitRetryAfterSeconds(error));
+    require('./account.js').recordAccountQuotaExhausted(email, rateLimitRetryAfterSeconds(error), model);
     return true;
   } catch (_) {
     // Marcar la cuenta es contabilidad interna: no puede tumbar la respuesta al cliente.
@@ -563,6 +581,7 @@ module.exports = {
   unclassifiedFailure,
   openAIErrorShape,
   noteRateLimitedAccount,
+  upstreamModelOf,
   ContextExternalizationError,
   isContextAttachmentError,
   RATE_LIMIT_CODE,

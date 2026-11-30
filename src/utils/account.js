@@ -646,9 +646,14 @@ class Account {
 
     /**
      * 获取下一个可用的账户对象（包含 proxy 等完整字段）
+     * @param {string[]} excludedEmails - 本次请求里已经用过的账户，轮换器跳过它们
+     * @param {string|null} [model] - The upstream model the request is for, as its body names it:
+     *   since Qwen2API-0mj (2026-11-30) the quota mark is for "account + model", so an account out
+     *   of another model's limit is still taken. Without a model, an account with any mark in
+     *   force is passed over, as before.
      * @returns {Object|null} 账户对象或 null
      */
-    getAccount(excludedEmails = []) {
+    getAccount(excludedEmails = [], model = null) {
         if (!this.isInitialized) {
             logger.warn('账户管理器尚未初始化完成', 'ACCOUNT')
             return null
@@ -659,7 +664,7 @@ class Account {
             return null
         }
 
-        const account = this.accountRotator.getNextAccount(excludedEmails)
+        const account = this.accountRotator.getNextAccount(excludedEmails, model)
         if (!account) {
             logger.error('所有账户令牌都不可用', 'ACCOUNT')
         }
@@ -905,9 +910,12 @@ class Account {
      * 额度耗尽藏在 HTTP 200 的 SSE 包体里，request.js 的状态码分支永远看不到它。
      * @param {string} email - 邮箱地址
      * @param {number|null} [retryAfterSeconds] - 上游给的真实等待（秒）
+     * @param {string|null} [model] - The upstream model the limit was hit for, as the request body
+     *   names it. Since Qwen2API-0mj (2026-11-30) the mark is for "account + model"; without a
+     *   model the whole account is marked, as before.
      */
-    recordAccountQuotaExhausted(email, retryAfterSeconds = null) {
-        this.accountRotator.recordQuotaExhausted(email, retryAfterSeconds)
+    recordAccountQuotaExhausted(email, retryAfterSeconds = null, model = null) {
+        this.accountRotator.recordQuotaExhausted(email, retryAfterSeconds, model)
     }
 
     /**

@@ -18,7 +18,8 @@ const sessionPersistence = require('./v2-session-persistence')
 const {
     ContextExternalizationError, isTransportInterruption, assertChatChallengeBreakerClosed,
     bindChatChallengeContext, chatChallengeFrom, isWafChallengeError, releaseChatProbe,
-    describeUpstreamFailure, unclassifiedFailure, ChatCreationError, assertChatCreationResponse
+    describeUpstreamFailure, unclassifiedFailure, ChatCreationError, assertChatCreationResponse,
+    upstreamModelOf
 } = require('./upstream-error.js')
 const { contextPrefixCache, prefixMatches, canonicalHistoryHash } = require('./context-prefix-cache.js')
 const {
@@ -696,10 +697,12 @@ const sendChatRequest = async (body, options = {}) => {
     // 获取可用的账户（包含 proxy 等完整字段）
     // excludeEmails：本次 HTTP 请求里已经烧掉的账户（流中途 failover）——轮换器跳过它们，
     // 即使它们对其他请求仍然可用。
+    // Since Qwen2API-0mj (2026-11-30) the account is taken for the request's model: one whose quota
+    // mark is for another model still serves this request.
     const excludeEmails = Array.isArray(options.excludeEmails) ? options.excludeEmails : []
     const currentAccount = options.currentAccount?.token
         ? options.currentAccount
-        : accountManager.getAccount(excludeEmails)
+        : accountManager.getAccount(excludeEmails, upstreamModelOf(body))
     const currentToken = currentAccount ? currentAccount.token : null
 
     if (!currentToken) {
@@ -912,9 +915,10 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
         const hadHttpResponse = !!lastError.response
         if (failure.rateLimited) {
             // La misma pared que el canal de payload, por el otro canal: la cuenta queda en
-            // cuota agotada (cooldown por defecto si el upstream no dijo cuanto esperar).
+            // cuota agotada (cooldown por defecto si el upstream no dijo cuanto esperar). Since
+            // Qwen2API-0mj (2026-11-30) for the request's model, which the body sent names.
             logger.error(`发送聊天请求失败: 账户额度已耗尽`, 'REQUEST', '', lastError.message)
-            accountManager.recordAccountQuotaExhausted(currentAccount.email, failure.retryAfter)
+            accountManager.recordAccountQuotaExhausted(currentAccount.email, failure.retryAfter, upstreamModelOf(body))
         } else if (lastError.notAccountFault === true && !hadHttpResponse) {
             // The signin worker could not carry the completions call (Qwen2API-3ue.3):
             // the egress's doing, not the account's — nothing to charge it with.
