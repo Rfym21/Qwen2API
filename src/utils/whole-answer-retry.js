@@ -68,21 +68,35 @@
  * failure itself, as the handlers of a whole answer do, and resolves with true once the stream was
  * delivered to its end.
  *
- * The daily-limit notice gets the request its one retry too (Qwen2API-0mj, 2026-11-30). An answer
- * that is the notice — qwen's "You've reached today's <model> limit", which comes as a normal 200 — is
- * not a death of the attempt but a wall: the pair "account + model" is put out of rotation by the
- * handler (utils/upstream-error.js#noteDailyLimitNotice) and the error of the recognition is let out
- * as a DailyLimitNoticeError. Then the request is made once more from its start, and the account is
- * taken for the model again — so it is another account, one whose mark is not for this model — and
- * the client never learns there was a first one. It is asked on the whole retry's own conditions — the
- * budget unspent, the request still young enough, the client there and told nothing — and on one more:
- * that the request is not bound to one account (`pinned`), for a request whose pictures were uploaded
- * from an account's page cannot be served by another. It is the request's ONE retry, the same budget
- * the whole retry is: asked for a death or for the notice, there is no third request. A second notice,
- * on the account it switched to, is answered as the 429 it is, never a chain. A notice whose retry
- * could not even start is answered as its refusal says: with no account left for the model, the request
- * module's refusal is the 429 of the quota with the wait of the soonest mark (request.js#sendChatRequest);
- * a retry refused for any other reason is answered as what it is.
+ * The daily-limit notice is asked again too (Qwen2API-0mj, 2026-11-30). An answer that is the notice —
+ * qwen's "You've reached today's <model> limit", which comes as a normal 200 — is not a death of the
+ * attempt but a wall: the pair "account + model" is put out of rotation by the handler
+ * (utils/upstream-error.js#noteDailyLimitNotice) and the error of the recognition is let out as a
+ * DailyLimitNoticeError. Then the request is made again from its start, and the account is taken for
+ * the model again — so it is another account, one whose mark is not for this model — and the client
+ * never learns there was a first one. It is asked on the whole retry's own conditions — the request
+ * still young enough, the client there and told nothing — and on one more: that the request is not
+ * bound to one account (`pinned`), for a request whose pictures were uploaded from an account's page
+ * cannot be served by another. A notice whose switch could not even start is answered as its refusal
+ * says: with no account left for the model, the request module's refusal is the 429 of the quota with
+ * the wait of the soonest mark (request.js#sendChatRequest); a switch refused for any other reason is
+ * answered as what it is.
+ *
+ * The notice gets not one switch but as many as there are accounts left for the model (Qwen2API-jy9,
+ * 2026-11-30). The limit is met on many accounts on a bad day, and with one switch the request was still
+ * answered with the notice on the account it switched to — by a calculation, not a measurement, about a
+ * quarter of the requests with half the pool out of the model. Every account that gives the notice is out
+ * of the model's rotation for an hour, so the switches end by themselves: with the last account the next
+ * request is refused by the request module, with the 429 of the quota. They are cut besides at
+ * DAILY_LIMIT_SWITCHES_MAX, and by the same budget of age as the whole retry.
+ *
+ * The switches are counted apart from the whole retry, which stays the request's ONE: a death of the
+ * attempt after two switches still gets its retry, and so does the notice after a death's. The two
+ * handlers that switch inside their own stream and turn (anthropic.js#handleAnthropicStream,
+ * openai-agent-runtime.js#runOpenAIAgentTurn) ask `takeNoticeSwitch` of the request's retry, so that the
+ * three roads go by one ceiling and one clock; a round that was the notice is no attempt of theirs, and is not
+ * counted as one. A notice with no switch left is answered as the 429 it is — with the wait of the soonest
+ * mark when the switch was refused for want of an account, as the request module says it.
  */
 
 const { logger } = require('./logger')
@@ -119,6 +133,14 @@ const CHATS_NEW_TIMED_OUT = 'chats_new_timeout'
 // this reason — the counter of the logs reads it as it reads the others.
 const DAILY_LIMIT = 'daily_limit_notice'
 
+// How many times, at the very most, one request is asked again for the daily-limit notice (Qwen2API-jy9). The
+// switches end by themselves while the marks take — an account that gave the notice is out of the model's
+// rotation for an hour, so no switch asks the same account twice — and a request never needs more of them than
+// the pool has accounts. This is for the case in which that does not hold: a pool that keeps handing back an
+// account which gave the notice already, its mark not taken. There the request is answered with the notice's
+// 429 at this number, and is not asked on until its budget of age has run out.
+const DAILY_LIMIT_SWITCHES_MAX = 32
+
 // How the log lines name the retry — begun, and delivered — of an answer read whole, and of a
 // stream (Qwen2API-6qx). The counter of the logs reads both (tools/egress-log-watch.js).
 const LINES = {
@@ -127,13 +149,16 @@ const LINES = {
 }
 
 // Injectable, like setRecoveryClockForTests in v2-session-persistence.js and setTimingForTests
-// in browser-egress.js: tests move the clock instead of waiting the budget out, and shorten or
-// hold the pause instead of sleeping through it.
+// in browser-egress.js: tests move the clock instead of waiting the budget out, shorten or
+// hold the pause instead of sleeping through it, and lower the ceiling of the notice's switches
+// instead of riding out thirty-odd rounds.
 let clock = () => Date.now()
 let sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-const setWholeAnswerRetryForTests = ({ now = null, pause = null } = {}) => {
+let noticeSwitchesMax = DAILY_LIMIT_SWITCHES_MAX
+const setWholeAnswerRetryForTests = ({ now = null, pause = null, switchesMax = null } = {}) => {
     clock = typeof now === 'function' ? now : () => Date.now()
     sleep = typeof pause === 'function' ? pause : ms => new Promise(resolve => setTimeout(resolve, ms))
+    noticeSwitchesMax = Number.isInteger(switchesMax) && switchesMax >= 0 ? switchesMax : DAILY_LIMIT_SWITCHES_MAX
 }
 
 /**
@@ -218,25 +243,49 @@ const CLIENT_LEFT = Symbol('client left')
  * @param {() => boolean} [request.pinned] - Whether the request can be served by the account it began
  *   on and no other (its pictures were uploaded from that account's page). Such a request is not
  *   asked again for the daily-limit notice; the whole retry is not touched by it (Qwen2API-0mj).
- * @returns {{run: Function, wants: Function}}
+ * @returns {{run: Function, wants: Function, takeNoticeSwitch: Function}}
  */
 const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null, pinned = null } = {}) => {
     const startedAt = clock()
     const gone = () => client?.gone() === true
+    // The ceiling of the notice's switches for this request, as it stands when the request begins
+    const switchesMax = noticeSwitchesMax
     // The words of this request's two lines
     const [begunLine, deliveredLine] = streamed ? LINES.streamed : LINES.whole
-    // Said once the retry is under way — for a death or for the notice: there is no third request.
+    // Said once the whole retry is under way: a death of the attempt gets the request's ONE retry.
     let spent = false
+    // The switches made for the daily-limit notice (Qwen2API-jy9): their own count, apart from the whole retry.
+    let noticeSwitches = 0
+
+    /**
+     * Whether the request has a switch more for the daily-limit notice: under the ceiling, and while the
+     * request is as young as the whole retry asks. Nothing else is asked here — whether the client is gone,
+     * whether it was told something, whether the request is bound to one account is the road's that switches,
+     * as it was.
+     * @returns {boolean}
+     */
+    const noticeSwitchLeft = () => noticeSwitches < switchesMax &&
+        clock() - startedAt < WHOLE_ANSWER_RETRY_BUDGET_MS
+
+    /**
+     * `noticeSwitchLeft`, and the switch taken when there is one: asked by the two handlers that switch
+     * inside their own stream and turn, and by `run` on the ordinary road — once, where the switch is made.
+     * @returns {boolean}
+     */
+    const takeNoticeSwitch = () => {
+        if (!noticeSwitchLeft()) return false
+        noticeSwitches += 1
+        return true
+    }
 
     /**
      * Whether the daily-limit notice gets this request asked again: on the whole retry's own conditions
-     * — the budget unspent, the request still young enough, the client told nothing — and on one more,
-     * that the request is not bound to one account. Whether the client is gone is not asked here: `wants`
-     * and `run` read it first, as they do for a death.
+     * — the request still young enough, under the ceiling of switches, the client told nothing — and on
+     * one more, that the request is not bound to one account. Whether the client is gone is not asked here:
+     * `wants` and `run` read it first, as they do for a death.
      * @returns {boolean}
      */
-    const wantsNotice = () => !spent && spoken?.() !== true && pinned?.() !== true &&
-        clock() - startedAt < WHOLE_ANSWER_RETRY_BUDGET_MS
+    const wantsNotice = () => spoken?.() !== true && pinned?.() !== true && noticeSwitchLeft()
 
     /**
      * What a first attempt's death gets: the reason of the retry, CLIENT_LEFT — or null, and
@@ -262,8 +311,8 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
          * both nothing is the handler's to answer — `run` makes the request once more, or ends it
          * for the client that left. False for everything else, and then the handler answers as it
          * always did — a stream too once it has said something to its client.
-         * Since Qwen2API-0mj: the same for the daily-limit notice — true while the request has its
-         * retry for it, and true when the client is gone, for the same reason.
+         * Since Qwen2API-0mj: the same for the daily-limit notice — true while the request has a
+         * switch for it, and true when the client is gone, for the same reason.
          * @param {Error} error - As the read of the answer ended
          * @returns {boolean}
          */
@@ -272,7 +321,18 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
             : !spent && judge({ broke: error }) !== null,
 
         /**
-         * One request answered whole, with its one retry.
+         * Whether the request has one switch more for the daily-limit notice, and the switch taken if it
+         * has (Qwen2API-jy9): under DAILY_LIMIT_SWITCHES_MAX, and while the request is younger than the
+         * whole retry's budget — counted from the controller's start, as that is. Asked by the handlers that
+         * switch inside their own stream or turn, and by `run` on the ordinary road, each where it makes
+         * the switch: what it answers is what the caller goes by, read once.
+         * @returns {boolean}
+         */
+        takeNoticeSwitch: takeNoticeSwitch,
+
+        /**
+         * One request answered whole, with its one retry — and with as many switches for the daily-limit
+         * notice as the request has (Qwen2API-jy9).
          * @param {object} handlers
          * @param {() => Promise<object>} handlers.send - One sendChatRequest, as the client made the request
          * @param {(upstream: object) => Promise<boolean|void>} handlers.answer - Reads one answer and answers the
@@ -308,7 +368,11 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                     try {
                         const delivered = await answer(upstream)
                         if (reason && delivered === true) {
-                            logger.info(`${deliveredLine} (原因: ${reason})`, 'REQUEST')
+                            // Since Qwen2API-jy9: how many switches the notice took to get here, said in the line.
+                            const switches = reason === DAILY_LIMIT
+                                ? `, ${noticeSwitches} switch${noticeSwitches === 1 ? '' : 'es'}`
+                                : ''
+                            logger.info(`${deliveredLine} (原因: ${reason}${switches})`, 'REQUEST')
                         }
                         return delivered === true
                     } catch (error) {
@@ -318,21 +382,24 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
 
                 // Since Qwen2API-0mj (2026-11-30): the answer was the daily-limit notice. The client left:
                 // nothing is retried, nothing answered, and nothing of it is logged as a failure. Asked again
-                // while the request has its retry for it; otherwise the notice's error goes back as it is,
-                // for the controller to answer the 429.
+                // while the request has a switch for it; otherwise the notice's error goes back as it is,
+                // for the controller to answer the 429. Since Qwen2API-jy9 the switch is one per account that
+                // gives the notice — under the ceiling and the budget of the request —, and does not spend the
+                // whole retry: a death of a switch of the notice's still gets the request's one retry.
                 if (failure.broke instanceof DailyLimitNoticeError) {
                     if (gone()) return false
-                    if (!wantsNotice()) throw failure.broke
+                    // The switch is asked of takeNoticeSwitch, and taken, in one: its answer is what the request
+                    // goes by — the clock is read once, and a switch is never made that was not counted.
+                    if (spoken?.() === true || pinned?.() === true || !takeNoticeSwitch()) throw failure.broke
                     reason = DAILY_LIMIT
-                    spent = true
                     logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
                     continue
                 }
-                // A refusal is answered with what it says (refused, below) — on the notice's retry too: with no
+                // A refusal is answered with what it says (refused, below) — on the notice's switch too: with no
                 // account left for the model the request module's refusal is the 429 of the quota, with the wait
                 // of the soonest mark; for any other reason it is what it is.
 
-                const verdict = reason ? null : judge(failure)
+                const verdict = spent ? null : judge(failure)
                 if (verdict === CLIENT_LEFT || (reason && gone())) return false
                 if (!verdict) {
                     // Not the retry's to mend — a first attempt that is not its, or the retry itself.
@@ -358,5 +425,6 @@ module.exports = {
     setWholeAnswerRetryForTests,
     reasonFor,
     WHOLE_ANSWER_RETRY_BUDGET_MS,
-    CHATS_NEW_TIMEOUT_PAUSE_MS
+    CHATS_NEW_TIMEOUT_PAUSE_MS,
+    DAILY_LIMIT_SWITCHES_MAX
 }

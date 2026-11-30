@@ -1,14 +1,16 @@
 // The daily-limit notice in a stream is held back and never shown; and a request that met it is asked
-// once more, silently, on another account for the same model (Qwen2API-0mj, commit 3 of 3).
+// again, silently, on another account for the same model (Qwen2API-0mj, commit 3 of 3) — and since
+// Qwen2API-jy9 as long as another account is left for the model: one switch per account that gives the
+// notice, under a ceiling and by the age of the request.
 //
 // The recognizer and the mark are tests/daily-limit-notice.test.js. Here: what the client sees, how
-// many times qwen is asked, which account is taken the second time, and when there is no second time —
-// a client that was already told something, a request bound to one account, a second notice on the
-// account it switched to, no account left for the model.
+// many times qwen is asked, which account is taken the next time, and when there is no next time —
+// a client that was already told something, a request bound to one account, the last account, a request
+// too old for another switch, a pool whose marks do not take.
 //
 // Driven through the whole controllers (handleChatCompletion, handleAnthropicMessages), since the
 // retry of a request is made by them (utils/whole-answer-retry.js), with the request module's answer
-// planned per call. One test goes through the real request module, so that the account of the second
+// planned per call. Some go through the real request module, so that the account of the next
 // request is the rotator's own choice and not the test's.
 //
 // Offline: the accounts are the manager's own, nothing reaches qwen.ai.
@@ -47,8 +49,8 @@ const AccountRotator = require('../src/utils/account-rotator')
 const requestModule = require('../src/utils/request.js')
 const realSendChatRequest = requestModule.sendChatRequest
 const upstreamError = require('../src/utils/upstream-error')
-const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG, DailyLimitNoticeError } = upstreamError
-const { createWholeAnswerRetry, setWholeAnswerRetryForTests, WHOLE_ANSWER_RETRY_BUDGET_MS } = require('../src/utils/whole-answer-retry')
+const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG, DailyLimitNoticeError, withQuotaWait, describeUpstreamFailure } = upstreamError
+const { createWholeAnswerRetry, setWholeAnswerRetryForTests, WHOLE_ANSWER_RETRY_BUDGET_MS, DAILY_LIMIT_SWITCHES_MAX } = require('../src/utils/whole-answer-retry')
 const { oneAccountForRequest } = require('../src/utils/chat-helpers')
 const config = require('../src/config/index.js')
 const { logger } = require('../src/utils/logger')
@@ -177,8 +179,10 @@ const askOpenAI = (res, { stream, model = MAX, tools = false, request = {} }) =>
 const askAnthropic = (res, { stream, model = PLUS, extra = {} }) => handleAnthropicMessages({
   body: { model, max_tokens: 64, stream, messages: MESSAGES, ...extra }
 }, res)
-/** The first answer and the second, as the plan gives them. */
-const plan = (first, second) => { upstreamPlan = [{ account: FIRST, frames: first }, { account: SECOND, frames: second }] }
+/** The answers of the request, as the plan gives them: the first, the second, the third — one per account, in order. */
+const plan = (...answers) => {
+  upstreamPlan = answers.map((frames, index) => ({ account: [FIRST, SECOND, THIRD][index], frames }))
+}
 const modelsMarked = email => [...(accountManager.accountRotator.quotaCooldownUntil.get(email)?.keys() || [])]
 
 /**
@@ -351,7 +355,9 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
         assert.deepEqual(modelsMarked(SECOND.email), [])
         const words = stream ? '流式整体重试' : '非流式整体重试'
         assert.equal(named(lines, `warn REQUEST ${words} (原因: daily_limit_notice)`).length, 1, lines().join('\n'))
-        assert.equal(named(lines, `info REQUEST ${words}成功 (原因: daily_limit_notice)`).length, 1, lines().join('\n'))
+        // Since Qwen2API-jy9: the delivered line says how many switches it took — one here.
+        assert.equal(named(lines, `info REQUEST ${words}成功 (原因: daily_limit_notice, 1 switch)`).length, 1, lines().join('\n'))
+        assert.equal(named(lines, `${words}成功`).length, 1, lines().join('\n'))
         assert.equal(named(lines, '(daily_limit_notice)：账户').length, 1, 'one recognition, one line of its own')
       }
     })
@@ -396,17 +402,25 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
     }
   })
 
-  it('the agent road, both accounts give the notice: one switch, then the 429 — the request’s own retry is not added on top', async () => {
+  it('the agent road, every account gives the notice: one switch per account, then the 429 — the request’s own retry is not added on top', async () => {
+    // Since Qwen2API-jy9: three accounts, two switches. (Before it: one switch, and the notice on the second
+    // account was answered with the 429 while a third account stood by for the model.)
     for (const stream of [true, false]) {
       accountManager.accountRotator.reset()
       sends = []
-      plan(notice(), notice())
-      const res = stream ? streamRes() : jsonRes()
-      await askOpenAI(res, { stream, ...AGENT })
-      assert.equal(sends.length, 2, `${stream ? 'stream' : 'no stream'}: the runtime's one switch, and no whole retry after it`)
-      assert.match(stream ? res.output : JSON.stringify(res.body), /insufficient_quota/)
+      const lines = await withLogs(async () => {
+        plan(notice(), notice(), notice())
+        const res = stream ? streamRes() : jsonRes()
+        await askOpenAI(res, { stream, ...AGENT })
+        assert.match(stream ? res.output : JSON.stringify(res.body), /insufficient_quota/)
+      })
+      assert.equal(sends.length, 3, `${stream ? 'stream' : 'no stream'}: the runtime's two switches, and no whole retry after them`)
+      assert.equal(named(lines, `(${DAILY_LIMIT_RETRY_LOG}); retrying with a different healthy account`).length, 2, lines().join('\n'))
+      // One line of the rotator per notice: the pair is marked where the answer was read, and not again by the switch.
+      assert.equal(named(lines, '额度已耗尽，该模型暂停轮询').length, 3, lines().join('\n'))
       assert.deepEqual(modelsMarked(FIRST.email), [MAX])
       assert.deepEqual(modelsMarked(SECOND.email), [MAX])
+      assert.deepEqual(modelsMarked(THIRD.email), [MAX])
     }
   })
 
@@ -494,22 +508,29 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
     }
   })
 
-  it('both accounts give the notice: one retry, then 429 — never a chain', async () => {
+  it('every account gives the notice: one switch per account, then 429 — the switches end with the pool', async () => {
     for (const stream of [true, false]) {
       accountManager.accountRotator.reset()
       sends = []
-      plan(notice(), notice())
-      const res = stream ? streamRes() : jsonRes()
-      await askOpenAI(res, { stream })
-      assert.equal(sends.length, 2, `${stream ? 'stream' : 'no stream'}: the second notice is not asked a third time`)
-      // Nothing reached the client, the response is still free: a real 429 with the hour.
-      assert.equal(res.statusCode, 429)
-      const error = JSON.parse(stream ? res.output : JSON.stringify(res.body)).error
-      assert.equal(error.type, 'insufficient_quota')
-      assert.equal(error.code, 'insufficient_quota', 'the wire’s native code, whichever catch answered')
-      assert.equal(String(res.headers['Retry-After']), String(HOUR))
+      const words = stream ? '流式整体重试' : '非流式整体重试'
+      const lines = await withLogs(async () => {
+        plan(notice(), notice(), notice())
+        const res = stream ? streamRes() : jsonRes()
+        await askOpenAI(res, { stream })
+        // Three answers that were the notice, each asked away from; the fourth request is refused — no account for the model.
+        assert.equal(sends.length, 4, `${stream ? 'stream' : 'no stream'}: the last notice is asked away from once, and the refusal ends it`)
+        // Nothing reached the client, the response is still free: a real 429 with the hour.
+        assert.equal(res.statusCode, 429)
+        const error = JSON.parse(stream ? res.output : JSON.stringify(res.body)).error
+        assert.equal(error.type, 'insufficient_quota')
+        assert.equal(error.code, 'insufficient_quota', 'the wire’s native code, whichever catch answered')
+        assert.equal(String(res.headers['Retry-After']), String(HOUR))
+      })
+      assert.equal(named(lines, `warn REQUEST ${words} (原因: daily_limit_notice)`).length, 3, lines().join('\n'))
+      assert.equal(named(lines, `${words}成功`).length, 0, 'nothing was delivered')
       assert.deepEqual(modelsMarked(FIRST.email), [MAX])
       assert.deepEqual(modelsMarked(SECOND.email), [MAX], 'the second pair is out of rotation too')
+      assert.deepEqual(modelsMarked(THIRD.email), [MAX])
     }
   })
 
@@ -532,21 +553,27 @@ describe('/v1/chat/completions: the notice is held, and the request is asked aga
     assert.deepEqual(modelsMarked(FIRST.email), [MAX])
   })
 
-  it('a retry refused for another reason is answered as what it is — not as the notice’s 429', async () => {
+  it('a switch refused for another reason is answered as what it is — not as the notice’s 429', async () => {
     // qwen answered the head of the second request with a 502: the request module hands the refusal on with its
     // own verdict. The second account is healthy; saying "insufficient quota" of it would lie.
+    // Since Qwen2API-jy9: the refusal is a death of the notice's switch, and the request's one whole retry is
+    // still its own — a third request is made, and refused the same way; the second refusal is answered.
     responder = () => {
-      if (sends.length === 2) {
+      if (sends.length >= 2) {
         return { status: false, response: null, message: 'Unexpected status 502', failure: unclassifiedFailure(502), upstreamStatus: 502 }
       }
     }
     plan(notice())
-    const res = jsonRes()
-    await askOpenAI(res, { stream: false })
-    assert.equal(res.statusCode, 502)
-    assert.equal(res.body.error.type, 'upstream_error')
-    assert.equal(res.headers['Retry-After'], undefined)
-    assert.equal(sends.length, 2)
+    const lines = await withLogs(async () => {
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 502)
+      assert.equal(res.body.error.type, 'upstream_error')
+      assert.equal(res.headers['Retry-After'], undefined)
+    })
+    assert.equal(sends.length, 3, 'the notice, the refused switch, the refused whole retry')
+    assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: upstream_5xx, 502)').length, 1, lines().join('\n'))
+    assert.equal(named(lines, '非流式整体重试成功').length, 0)
     assert.deepEqual(modelsMarked(FIRST.email), [MAX])
     assert.deepEqual(modelsMarked(SECOND.email), [], 'the healthy account is not marked')
   })
@@ -812,9 +839,9 @@ describe('/v1/messages: held, and the round made again inside the stream', () =>
     assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
   })
 
-  it('stream: both accounts give the notice — one switch, then the error event; no third request', async () => {
+  it('stream: every account gives the notice — one switch per account, then the error event', async () => {
     const lines = await withLogs(async () => {
-      plan(notice(), notice())
+      plan(notice(), notice(), notice())
       const res = streamRes()
       await askAnthropic(res, { stream: true })
       const events = anthropicEvents(res.output)
@@ -822,11 +849,17 @@ describe('/v1/messages: held, and the round made again inside the stream', () =>
       assert.equal(anthropicText(res.output), '')
       assert.equal(events.filter(item => item.event === 'error').length, 1)
       assert.equal(events.at(-1).event, 'error')
+      assert.equal(events.at(-1).data.error.type, 'rate_limit_error')
     })
-    assert.equal(sends.length, 2)
+    // Three answers that were the notice, each switched away from; the fourth request is refused — no account for
+    // the model —, and the notice's error ends the stream.
+    assert.equal(sends.length, 4)
+    assert.deepEqual(sends[1].excluded, [FIRST.email])
+    assert.deepEqual(sends[2].excluded, [SECOND.email])
     assert.deepEqual(modelsMarked(FIRST.email), [PLUS])
     assert.deepEqual(modelsMarked(SECOND.email), [PLUS])
-    assert.equal(named(lines, `(${DAILY_LIMIT_RETRY_LOG})`).length, 1, 'the switch is said once')
+    assert.deepEqual(modelsMarked(THIRD.email), [PLUS])
+    assert.equal(named(lines, `(${DAILY_LIMIT_RETRY_LOG})`).length, 3, 'each switch is said once, the last one included — its request is the refusal')
     assert.equal(named(lines, `${DAILY_LIMIT_RETRY_LOG}_ok`).length, 0, 'and not as delivered')
   })
 
@@ -874,15 +907,21 @@ describe('/v1/messages: held, and the round made again inside the stream', () =>
   it('the reused history prefix is not forgotten after the notice: qwen answered without reading it', async () => {
     // Any other upstream error may be the stale prefix and is forgotten (tests/chat-challenge.test.js); the
     // notice is not — forgetting it would make every later request upload and parse the whole history again.
-    upstreamPlan = [
-      { account: FIRST, frames: notice(), extra: { contextPrefixReused: true } },
-      { account: SECOND, frames: notice(), extra: { contextPrefixReused: true } }
-    ]
-    const res = jsonRes()
-    await askAnthropic(res, { stream: false })
-    assert.equal(res.statusCode, 429)
-    assert.equal(sends.length, 2)
-    assert.deepEqual(invalidatedPrefixes, [])
+    // The notice comes back as an error once the request has no switch left: the ceiling, lowered for the test.
+    setWholeAnswerRetryForTests({ switchesMax: 1 })
+    try {
+      upstreamPlan = [
+        { account: FIRST, frames: notice(), extra: { contextPrefixReused: true } },
+        { account: SECOND, frames: notice(), extra: { contextPrefixReused: true } }
+      ]
+      const res = jsonRes()
+      await askAnthropic(res, { stream: false })
+      assert.equal(res.statusCode, 429)
+      assert.equal(sends.length, 2)
+      assert.deepEqual(invalidatedPrefixes, [])
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
   })
 
   it('stream, with tools: the notice followed by a brace the text parser still holds is not the notice — delivered whole', async () => {
@@ -1000,5 +1039,408 @@ describe('the request’s retry for the notice, asked of the retry itself', () =
     const retry = createWholeAnswerRetry({ client: { gone: () => true }, spoken: () => true, pinned: () => true })
     assert.equal(retry.wants(new DailyLimitNoticeError()), true)
     assert.equal(retry.wants(Object.assign(new Error('other side closed'), { code: 'ECONNRESET' })), true, 'as for a death')
+  })
+})
+
+// ===================================================================================
+describe('Qwen2API-jy9: the notice is switched while another account is left for the model', () => {
+  const AGENT = { tools: true }
+  const wordsOf = stream => (stream ? '流式整体重试' : '非流式整体重试')
+  /** An answer whose connection goes under its reader before a frame: the mid-stream break of tests/anthropic-midstream-failover.test.js. */
+  const brokenStream = () => {
+    async function* gen() {
+      yield* []
+      throw Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+    }
+    const stream = gen()
+    stream.on = () => stream
+    return stream
+  }
+
+  it('/v1/chat/completions: the notice twice, then the answer — two switches, and the delivered line says so', async () => {
+    for (const stream of [true, false]) {
+      accountManager.accountRotator.reset()
+      sends = []
+      const lines = await withLogs(async () => {
+        plan(notice(), notice(), answer('pong'))
+        const res = stream ? streamRes() : jsonRes()
+        await askOpenAI(res, { stream })
+        const text = stream
+          ? openaiFrames(res.output).map(item => item.choices?.[0]?.delta?.content || '').join('')
+          : answeredText(res)
+        assert.equal(text, 'pong', stream ? 'stream' : 'no stream')
+      })
+      assert.equal(sends.length, 3)
+      const words = wordsOf(stream)
+      assert.equal(named(lines, `warn REQUEST ${words} (原因: daily_limit_notice)`).length, 2, lines().join('\n'))
+      assert.equal(named(lines, `info REQUEST ${words}成功 (原因: daily_limit_notice, 2 switches)`).length, 1, lines().join('\n'))
+      assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+      assert.deepEqual(modelsMarked(SECOND.email), [MAX])
+      assert.deepEqual(modelsMarked(THIRD.email), [])
+    }
+  })
+
+  it('no stream: the notice, then qwen’s 5xx on the head of the switch — the death still gets the request’s one whole retry', async () => {
+    // The switches of the notice and the whole retry are counted apart. Before, the refusal of a switch was
+    // answered as it was, and the client got a 502 from a request whose whole retry was unused.
+    responder = () => {
+      if (sends.length === 2) {
+        return { status: false, response: null, message: 'Unexpected status 502', failure: unclassifiedFailure(502), upstreamStatus: 502 }
+      }
+    }
+    const lines = await withLogs(async () => {
+      plan(notice(), answer('pong'))
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 200)
+      assert.equal(answeredText(res), 'pong')
+    })
+    assert.equal(sends.length, 3, 'the request, the switch, the whole retry')
+    assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: daily_limit_notice)').length, 1, lines().join('\n'))
+    assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: upstream_5xx, 502)').length, 1, lines().join('\n'))
+    assert.equal(named(lines, 'info REQUEST 非流式整体重试成功 (原因: upstream_5xx, 502)').length, 1, lines().join('\n'))
+  })
+
+  it('no stream: the whole retry meets the notice — it is switched all the same, the request’s retry spent or not', async () => {
+    responder = () => {
+      if (sends.length === 1) {
+        return { status: false, response: null, message: 'Unexpected status 502', failure: unclassifiedFailure(502), upstreamStatus: 502 }
+      }
+    }
+    const lines = await withLogs(async () => {
+      plan(notice(), answer('pong'))
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+      assert.equal(answeredText(res), 'pong')
+    })
+    assert.equal(sends.length, 3, 'the request, the whole retry, the switch')
+    assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: upstream_5xx, 502)').length, 1, lines().join('\n'))
+    assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: daily_limit_notice)').length, 1, lines().join('\n'))
+    assert.equal(named(lines, 'info REQUEST 非流式整体重试成功 (原因: daily_limit_notice, 1 switch)').length, 1, lines().join('\n'))
+    assert.deepEqual(modelsMarked(FIRST.email), [MAX])
+  })
+
+  it('no stream: a pool whose marks do not take — the ceiling of switches ends the request, not its budget of age', async () => {
+    // The account that answers has no email to mark: the rotator has nobody to keep out, and every switch finds
+    // an account again. Thirty-odd rounds are not ridden out here: the ceiling is lowered for the test. The
+    // stand-in answers the notice forty times and refuses after that — a ceiling that failed would run to the
+    // refusal, and be caught by the count, not by a hang.
+    setWholeAnswerRetryForTests({ switchesMax: 2 })
+    try {
+      let answers = 0
+      const accountless = { token: 'nobody-test-token' }
+      responder = () => {
+        answers += 1
+        if (answers > 40) {
+          return { status: false, response: null, message: 'no account for the model', failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: HOUR } }
+        }
+        return { status: true, response: streamOf(notice()), currentAccount: accountless }
+      }
+      const lines = await withLogs(async () => {
+        const res = jsonRes()
+        await askOpenAI(res, { stream: false })
+        assert.equal(res.statusCode, 429)
+        assert.equal(res.body.error.type, 'insufficient_quota')
+        assert.equal(String(res.headers['Retry-After']), String(HOUR))
+      })
+      assert.equal(sends.length, 3, 'the request, and two switches: the ceiling')
+      assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: daily_limit_notice)').length, 2, lines().join('\n'))
+      assert.equal(named(lines, '(daily_limit_notice)：账户 unknown').length, 3, 'every answer was the notice')
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('no stream: the second switch is not made once the request is as old as the budget — 429', async () => {
+    let now = 1000
+    setWholeAnswerRetryForTests({ now: () => now })
+    try {
+      responder = () => { if (sends.length === 2) now += WHOLE_ANSWER_RETRY_BUDGET_MS }
+      plan(notice(), notice(), answer('pong'))
+      const res = jsonRes()
+      await askOpenAI(res, { stream: false })
+      assert.equal(res.statusCode, 429)
+      assert.equal(sends.length, 2, 'the request and one switch; the second notice found the request too old')
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('through the real request module: every account gives the notice — three answers, three marks, then the request module’s 429', async () => {
+    const qwen = stubbingQwen(() => notice())
+    throughTheRealOne = true
+    try {
+      const lines = await withLogs(async () => {
+        const res = jsonRes()
+        await askOpenAI(res, { stream: false })
+        assert.equal(res.statusCode, 429)
+        assert.equal(res.body.error.type, 'insufficient_quota')
+        const retryAfter = Number(res.headers['Retry-After'])
+        assert.ok(retryAfter > 0 && retryAfter <= HOUR, `the wait of the soonest mark: ${retryAfter} s`)
+      })
+      assert.equal(named(lines, 'warn REQUEST 非流式整体重试 (原因: daily_limit_notice)').length, 3, lines().join('\n'))
+      assert.equal(named(lines, '非流式整体重试成功').length, 0, lines().join('\n'))
+      assert.equal(lines().filter(line => line.includes('的额度在所有可用账户上已用尽，最早 ')).length, 1, lines().join('\n'))
+    } finally {
+      qwen.restore()
+      throughTheRealOne = false
+    }
+    assert.deepEqual(qwen.calls.completions, [FIRST.email, SECOND.email, THIRD.email], 'each account asked once')
+    for (const account of [FIRST, SECOND, THIRD]) assert.deepEqual(modelsMarked(account.email), [MAX])
+  })
+
+  it('the agent road: a round that was the notice is no attempt of the model’s — two switches with a budget of two attempts', async () => {
+    // Before Qwen2API-jy9 a switch was made from every attempt but the last: with two attempts, the notice on
+    // the second account ended the turn with the 429 while a third stood by for the model.
+    const before = config.agentTurnMaxAttempts
+    config.agentTurnMaxAttempts = 2
+    try {
+      for (const stream of [true, false]) {
+        accountManager.accountRotator.reset()
+        sends = []
+        plan(notice(), notice(), agentAnswer())
+        const res = stream ? streamRes() : jsonRes()
+        await askOpenAI(res, { stream, ...AGENT })
+        const wire = stream ? res.output : JSON.stringify(res.body)
+        assert.match(wire, /OK/, `${stream}: the third account’s answer is delivered`)
+        assert.doesNotMatch(wire, /insufficient_quota/)
+        assert.equal(sends.length, 3)
+      }
+    } finally {
+      config.agentTurnMaxAttempts = before
+    }
+  })
+
+  it('the agent road: the last account gives the notice — the 429 carries the wait of the soonest mark, not the notice’s hour', async () => {
+    for (const stream of [true, false]) {
+      accountManager.accountRotator.reset()
+      sends = []
+      // The third account was put out of the model ten minutes ago by another request; the first two give the notice now.
+      accountManager.accountRotator.recordQuotaExhausted(THIRD.email, 600, MAX)
+      plan(notice(), notice())
+      const res = stream ? streamRes() : jsonRes()
+      await askOpenAI(res, { stream, ...AGENT })
+      // Without a stream the wait is the header; with one the stream is committed, and the wait is in the error frame.
+      const retryAfter = stream
+        ? openaiFrames(res.output).filter(item => item.error).at(-1)?.error.retry_after
+        : Number(res.headers['Retry-After'])
+      assert.ok(retryAfter > 0 && retryAfter <= 600, `${stream ? 'stream' : 'no stream'}: the soonest of the marks, not the notice’s hour: ${retryAfter} s`)
+      assert.equal(sends.length, 2)
+      assert.match(stream ? res.output : JSON.stringify(res.body), /insufficient_quota/)
+    }
+  })
+
+  it('/v1/messages: the last account gives the notice — the 429 and the error event carry the wait of the soonest mark', async () => {
+    // Without a stream, through the real request module: its own refusal, with the wait of the mark another
+    // request wrote ten minutes ago.
+    accountManager.accountRotator.recordQuotaExhausted(THIRD.email, 600, PLUS)
+    const qwen = stubbingQwen(() => notice())
+    throughTheRealOne = true
+    try {
+      const res = jsonRes()
+      await askAnthropic(res, { stream: false })
+      assert.equal(res.statusCode, 429)
+      assert.equal(res.body.error.type, 'rate_limit_error')
+      const retryAfter = Number(res.headers['Retry-After'])
+      assert.ok(retryAfter > 0 && retryAfter <= 600, `the soonest of the marks: ${retryAfter} s`)
+    } finally {
+      qwen.restore()
+      throughTheRealOne = false
+    }
+    assert.deepEqual(qwen.calls.completions, [FIRST.email, SECOND.email], 'two accounts asked; the third request found none')
+
+    // With a stream: the handler's own switch is refused the same way, and the error event says the same.
+    accountManager.accountRotator.reset()
+    sends = []
+    let refused = false
+    responder = () => {
+      // The request after the third notice: the request module has no account for the model.
+      if (sends.length === 4 && !refused) {
+        refused = true
+        return { status: false, response: null, message: "Today's limit of the model is reached on every account; ask again after Retry-After, or switch to another model", failure: { rateLimited: true, overloaded: false, status: 429, retryAfter: 600 } }
+      }
+    }
+    plan(notice(), notice(), notice())
+    const streamed = streamRes()
+    await askAnthropic(streamed, { stream: true })
+    const events = anthropicEvents(streamed.output)
+    assert.equal(anthropicText(streamed.output), '')
+    assert.equal(events.filter(item => item.event === 'error').length, 1)
+    assert.equal(events.at(-1).data.error.type, 'rate_limit_error')
+    assert.equal(events.at(-1).data.error.retry_after, 600, 'the wait of the refusal, in the event')
+    assert.equal(sends.length, 4)
+  })
+
+  it('/v1/messages stream: the second switch is not made once the request is as old as the budget — the error event ends the stream', async () => {
+    let now = 1000
+    setWholeAnswerRetryForTests({ now: () => now })
+    try {
+      responder = () => { if (sends.length === 2) now += WHOLE_ANSWER_RETRY_BUDGET_MS }
+      plan(notice(), notice(), answer('pong'))
+      const res = streamRes()
+      await askAnthropic(res, { stream: true })
+      const events = anthropicEvents(res.output)
+      assert.equal(anthropicText(res.output), '')
+      assert.equal(events.filter(item => item.event === 'error').length, 1)
+      assert.equal(events.at(-1).data.error.type, 'rate_limit_error')
+      assert.equal(sends.length, 2, 'the request and one switch; the second notice found the request too old')
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('/v1/messages stream: the ceiling of switches — one allowed, and the second notice is the error event', async () => {
+    setWholeAnswerRetryForTests({ switchesMax: 1 })
+    try {
+      plan(notice(), notice(), answer('pong'))
+      const res = streamRes()
+      await askAnthropic(res, { stream: true })
+      const events = anthropicEvents(res.output)
+      assert.equal(anthropicText(res.output), '')
+      assert.equal(events.filter(item => item.event === 'error').length, 1)
+      assert.equal(sends.length, 2)
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('the agent road: the ceiling of switches — one allowed, and the second notice is the 429', async () => {
+    setWholeAnswerRetryForTests({ switchesMax: 1 })
+    try {
+      for (const stream of [true, false]) {
+        accountManager.accountRotator.reset()
+        sends = []
+        plan(notice(), notice(), agentAnswer())
+        const res = stream ? streamRes() : jsonRes()
+        await askOpenAI(res, { stream, ...AGENT })
+        assert.match(stream ? res.output : JSON.stringify(res.body), /insufficient_quota/)
+        assert.equal(sends.length, 2, stream ? 'stream' : 'no stream')
+      }
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+  })
+
+  it('the agent road: a notice on the last attempt is switched too — the round that replaces it is that attempt again', async () => {
+    // tool_choice=required, and prose: the gate rejects the first round and asks for a correcting one; that is the
+    // second and last attempt of a budget of two, and it is the notice. No attempt of the model's: it is switched,
+    // and the round that answers — a clean call of the declared tool — is the second attempt still.
+    const before = config.agentTurnMaxAttempts
+    config.agentTurnMaxAttempts = 2
+    try {
+      const lines = await withLogs(async () => {
+        plan(answer('pong, and no tool at all'), notice(), answer('[TOOL CALL]{"name":"get_time","arguments":{}}[END TOOL CALL]'))
+        const res = jsonRes()
+        await askOpenAI(res, { stream: false, ...AGENT, request: { tool_choice: 'required' } })
+        assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+        assert.match(JSON.stringify(res.body), /get_time/, 'the call the gate wanted, from the third account')
+        assert.doesNotMatch(JSON.stringify(res.body), /insufficient_quota/)
+      })
+      assert.equal(sends.length, 3, 'the round the gate rejected, the notice, the answer')
+      assert.equal(sends[1].pinned, FIRST.email, 'the correcting round stayed on the first account')
+      assert.equal(sends[2].pinned, THIRD.email, 'the switch went to the third')
+      assert.equal(named(lines, 'Agent attempt 2/2: insufficient_quota (daily_limit_retry); retrying with a different healthy account').length, 1,
+        `the notice came on the second and last attempt, and was switched: ${lines().join('\n')}`)
+      assert.equal(named(lines, '尝试次数用尽').length, 0, 'no attempt of the budget was spent on it')
+      assert.equal(named(lines, `(${DAILY_LIMIT_RETRY_LOG}); retrying with a different healthy account`).length, 1, lines().join('\n'))
+    } finally {
+      config.agentTurnMaxAttempts = before
+    }
+  })
+
+  it('/v1/messages stream: a notice switch and the failover of a mid-stream break are counted apart — a stream gets both', async () => {
+    // The first account gives the notice; the second's answer breaks before any block; the third answers.
+    plan(notice(), [], answer('pong'))
+    upstreamPlan[1] = { account: SECOND, stream: brokenStream }
+    const res = streamRes()
+    await askAnthropic(res, { stream: true })
+    assert.equal(anthropicText(res.output), 'pong')
+    const events = anthropicEvents(res.output)
+    assert.equal(events.filter(item => item.event === 'message_start').length, 1, 'one message')
+    assert.equal(events.filter(item => item.event === 'error').length, 0)
+    assert.equal(events.at(-1).event, 'message_stop')
+    assert.equal(sends.length, 3)
+    assert.deepEqual(sends[1].excluded, [FIRST.email], 'the notice: away from the account that gave it')
+    assert.deepEqual(sends[2].excluded, [SECOND.email], 'the break: away from the account that broke')
+  })
+
+  it('/v1/messages stream: a break, then the notice on the account that took over — switched all the same, and the third answers', async () => {
+    // The other way round: the break used its one failover, and that is no reason to leave the notice unswitched.
+    plan([], notice(), answer('pong'))
+    upstreamPlan[0] = { account: FIRST, stream: brokenStream }
+    const res = streamRes()
+    await askAnthropic(res, { stream: true })
+    assert.equal(anthropicText(res.output), 'pong')
+    const events = anthropicEvents(res.output)
+    assert.equal(events.filter(item => item.event === 'message_start').length, 1, 'one message')
+    assert.equal(events.filter(item => item.event === 'error').length, 0)
+    assert.equal(events.at(-1).event, 'message_stop')
+    assert.equal(sends.length, 3)
+    assert.deepEqual(sends[1].excluded, [FIRST.email], 'the break: away from the account that broke')
+    assert.deepEqual(sends[2].excluded, [SECOND.email], 'the notice: away from the account that gave it')
+    assert.deepEqual(modelsMarked(SECOND.email), [PLUS])
+    assert.deepEqual(modelsMarked(FIRST.email), [], 'a break marks nobody')
+  })
+
+  it('/v1/messages stream, asked on its own — no retry of a controller: the same switches, counted from the handler', async () => {
+    const accounts = [FIRST, SECOND, THIRD]
+    let calls = 0
+    const res = streamRes()
+    await handleAnthropicStream(res, {
+      message_id: 'msg_own', model: PLUS, hasTools: false, historyToolCalls: [], allowedToolNames: [],
+      toolSchemas: null, requestBody: { model: PLUS, messages: MESSAGES }, currentAccount: FIRST,
+      accountPinned: false, upstreamOptions: {}, client: null,
+      sendRequest: async () => {
+        calls += 1
+        return { status: true, response: streamOf(calls < 2 ? notice() : answer('pong')), currentAccount: accounts[calls] }
+      }
+    }, streamOf(notice()))
+    assert.equal(calls, 2, 'the notice on the first account, and on the second; the third answered')
+    assert.equal(anthropicText(res.output), 'pong')
+    assert.equal(anthropicEvents(res.output).filter(item => item.event === 'message_start').length, 1)
+    assert.equal(anthropicEvents(res.output).at(-1).event, 'message_stop')
+  })
+
+  it('takeNoticeSwitch: taken once per call while the request has them — to the ceiling, and to the budget', () => {
+    let now = 1000
+    setWholeAnswerRetryForTests({ now: () => now, switchesMax: 2 })
+    try {
+      const retry = createWholeAnswerRetry()
+      assert.equal(retry.wants(new DailyLimitNoticeError()), true)
+      assert.equal(retry.takeNoticeSwitch(), true)
+      assert.equal(retry.takeNoticeSwitch(), true)
+      assert.equal(retry.takeNoticeSwitch(), false, 'the ceiling')
+      assert.equal(retry.wants(new DailyLimitNoticeError()), false, 'and wants says the same')
+      // A request that is shown something, or bound to one account, has no switch whatever is left of them.
+      const shown = createWholeAnswerRetry({ spoken: () => true })
+      assert.equal(shown.wants(new DailyLimitNoticeError()), false)
+      const bound = createWholeAnswerRetry({ pinned: () => true })
+      assert.equal(bound.wants(new DailyLimitNoticeError()), false)
+      // The budget of age: the same one as the whole retry's.
+      const young = createWholeAnswerRetry()
+      assert.equal(young.takeNoticeSwitch(), true)
+      now += WHOLE_ANSWER_RETRY_BUDGET_MS
+      assert.equal(young.takeNoticeSwitch(), false, 'as old as the budget')
+      // A ceiling that does not cut a pool short: the service runs with sixteen accounts.
+      assert.ok(DAILY_LIMIT_SWITCHES_MAX >= 16, String(DAILY_LIMIT_SWITCHES_MAX))
+    } finally {
+      setWholeAnswerRetryForTests()
+    }
+    assert.equal(createWholeAnswerRetry().takeNoticeSwitch(), true, 'the default ceiling is back')
+  })
+
+  it('withQuotaWait: the notice’s error carries the wait of a quota’s verdict, and nothing else changes it', () => {
+    const error = new DailyLimitNoticeError()
+    assert.equal(describeUpstreamFailure(error).retryAfter, HOUR)
+    assert.equal(withQuotaWait(error, { rateLimited: true, retryAfter: 600 }), error, 'the same error, with the wait on it')
+    assert.equal(describeUpstreamFailure(error).retryAfter, 600)
+    for (const failure of [null, undefined, unclassifiedFailure(502), { rateLimited: false, retryAfter: 600 }, { rateLimited: true, retryAfter: null }]) {
+      const other = new DailyLimitNoticeError()
+      assert.equal(withQuotaWait(other, failure), other)
+      assert.equal(describeUpstreamFailure(other).retryAfter, HOUR, JSON.stringify(failure))
+    }
+    assert.equal(describeUpstreamFailure(withQuotaWait(new DailyLimitNoticeError(), { rateLimited: true, retryAfter: 300 })).retryAfter, 300)
+    assert.equal(describeUpstreamFailure(withQuotaWait(new DailyLimitNoticeError(), { rateLimited: true, retryAfter: 0 })).retryAfter, HOUR, 'no wait said: the hour')
   })
 })
