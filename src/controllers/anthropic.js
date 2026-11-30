@@ -71,6 +71,12 @@ const {
   isWafChallengeError,
   noteRateLimitedAccount,
   unclassifiedFailure,
+  upstreamModelOf,
+  assertAnswerIsNotDailyLimitNotice,
+  createDailyLimitNoticeWatch,
+  noteDailyLimitNotice,
+  DailyLimitNoticeError,
+  DAILY_LIMIT_RETRY_LOG,
   RATE_LIMIT_ANTHROPIC_TYPE,
   UpstreamResponseError
 } = require('../utils/upstream-error.js');
@@ -813,9 +819,10 @@ const buildInternalRequest = async (anthropicReq, client = null) => {
    // is uploaded from its page, and the chat is made on it too. Nothing is taken for a
    // request that uploads nothing.
    // `client`: a client that goes away takes the upload of its pictures with it (Qwen2API-4l1).
-   const uploadAccount = oneAccountForRequest();
-   const parsedMessages = await parserMessages(flat, thinkingCfg, chatType, uploadAccount.get, client);
   const parsedModel = await parserModel(model);
+  // Since Qwen2API-0mj (2026-11-30): taken for the request's model — an account out of another model's limit uploads as well.
+  const uploadAccount = oneAccountForRequest(parsedModel);
+  const parsedMessages = await parserMessages(flat, thinkingCfg, chatType, uploadAccount.get, client);
 
   // 4. 合并 system 文本与工具提示词到最终用户消息开头
   // Orden fijo en ambos caminos: toolPrompt -> ledger -> envelope -> directive. El ledger
@@ -1383,6 +1390,10 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   let agentTagStripper = null;
   let normalizeDelta = null;
   let acceptUpstreamFrame = null;
+  // Since Qwen2API-0mj (2026-11-30): the round's text, held back while it may still be the daily-limit notice.
+  let noticeWatch = null;
+  // Whether a round of this stream was switched to another account for the notice — once at most.
+  let noticeFailover = false;
 
   const startAttempt = () => {
     parser = hasTools ? createToolCallStreamParser({ allowedToolNames, toolSchemas }) : null;
@@ -1414,6 +1425,25 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     normalizeDelta = createUpstreamDeltaNormalizer({ clientToolNames: allowedToolNames });
     acceptUpstreamFrame = createUpstreamResponseFilter();
     upstreamFinishReason = null;
+    // Since Qwen2API-0mj (2026-11-30): fresh for the round — what the round's text may still turn out to be.
+    noticeWatch = createDailyLimitNoticeWatch();
+  };
+
+  /**
+   * Since Qwen2API-0mj (2026-11-30): the round is over — what the watch held back is decided.
+   * Not the notice: the text is written now, whole and unchanged, and the round goes on as before (null).
+   * The notice: the pair "account + model" is put out of rotation and the error of the recognition is
+   * given back — before a byte of the notice reached the client.
+   * @returns {Error|null}
+   */
+  const settleDailyLimitNotice = () => {
+    const { notice, held } = noticeWatch.end();
+    // With tools the text-channel parser may still hold what followed the text — the start of a call it has
+    // not made up its mind about: the answer goes on past what the watch saw, and is not the notice.
+    const goesOn = notice && !!parser && typeof parser.hasPendingText === 'function' && parser.hasPendingText();
+    if (held && (!notice || goesOn)) emitTextDelta(held);
+    if (!notice || goesOn) return null;
+    return noteDailyLimitNotice(ctx.currentAccount, upstreamModelOf(requestBody));
   };
 
   /**
@@ -1451,6 +1481,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     // 文本抑制重试：思考增量一个字节都不上线（attemptThinkText 在 onUpstreamDelta
     // 已经记账，think 晋升与 thought_tool_call 证据不受影响）。tool_use 上线之后同理。
     if (suppressAttemptOutput || suppressPostToolUseOutput) return;
+    commitNoticeWatch();
     if (!thinkingBlockOpen) {
       closeTextBlockIfOpen();
       blockIndex += 1;
@@ -1475,6 +1506,12 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
    */
   const emitTextDelta = (text, { countsAsVisible = true } = {}) => {
     if (!text) return;
+    // Since Qwen2API-0mj (2026-11-30): null while the text is held back as a possible start of qwen's
+    // daily-limit notice (utils/upstream-error.js#createDailyLimitNoticeWatch) — decided by
+    // settleDailyLimitNotice when the round is over; otherwise everything to write now, in order.
+    const out = pastNoticeWatch ? text : noticeWatch.push(text);
+    if (out === null) return;
+    text = out;
     // attemptVisibleText 是**检测输入**（malformed_protocol / missing_tool / think
     // 晋升守卫），被抑制的重试轮也要如实累计；visibleText 只映照真正写上线的字节。
     if (countsAsVisible) attemptVisibleText += text;
@@ -1498,6 +1535,25 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   };
 
   /**
+   * Since Qwen2API-0mj (2026-11-30): a block of another kind — a tool call, a thinking block — is about to
+   * open while the watch may still be holding the start of the text: what was held is written first, in
+   * order, so the block does not get ahead of it; the watch stays on for the words that follow.
+   */
+  // While the text the watch just gave back is written: the watch stays on for the words that follow, and
+  // pushed back through it the given-back text would only be held again.
+  let pastNoticeWatch = false;
+  const commitNoticeWatch = () => {
+    const out = noticeWatch.commit();
+    if (!out) return;
+    pastNoticeWatch = true;
+    try {
+      emitTextDelta(out);
+    } finally {
+      pastNoticeWatch = false;
+    }
+  };
+
+  /**
    * 输出一个完整的 tool_use 块（按 input_json_delta 切片）。跨通道副本在这里丢弃 ——
    * 这不是失控信号（失控的判定在文本通道循环里，见 createTextChannelRunawayGuard）；
    * 发射即置位 hasEmittedToolCalls。tool_use 之后的输出抑制不在这里：原生晋升
@@ -1514,6 +1570,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       return false;
     }
     hasEmittedToolCalls = true;
+    commitNoticeWatch();
     closeThinkingBlockIfOpen();
     closeTextBlockIfOpen();
     blockIndex += 1;
@@ -1745,7 +1802,8 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       const failedEmail = ctx.currentAccount?.email || null;
       // Cuota: pausa la cuenta antes de sortear otra. Transporte: solo anota el email; un
       // cierre a mitad de stream no es culpa de la cuenta y no debe acercarla al cooldown.
-      recordFailedAccount(e, ctx.currentAccount);
+      // Since Qwen2API-0mj (2026-11-30): a quota failure marks "account + model" — the model the sent body names.
+      recordFailedAccount(e, ctx.currentAccount, upstreamModelOf(requestBody));
       let retryResp = null;
       try {
         await withPing(async () => {
@@ -1771,8 +1829,47 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       if (retryResp.currentAccount) ctx.currentAccount = retryResp.currentAccount;
       continue;
     }
-    attemptsMade += 1;
+
+    // Since Qwen2API-0mj (2026-11-30): the round's text was held back while it could still be the daily-limit
+    // notice. Not the notice: the held text is written and the round goes on as before. The notice: the pair
+    // "account + model" is put out of rotation, and — while the client has not been shown a single content
+    // block, so the notice never reached it — the round is made again on another account for this model, once
+    // per stream. Otherwise the error goes out to the catch of the handler, which ends the stream with the
+    // quota's event. The stream stays the client's one: message_start went out once, and pings kept it alive.
+    // A round that was the notice is no attempt of the model's, so it is not counted as one: the round that
+    // replaces it gets the whole budget of the turn gate.
+    const noticeError = settleDailyLimitNotice();
     ensureMessageStart();
+    if (noticeError) {
+      // Once a stream: failoverRetries is the counter of every switch this stream made, the notice's included.
+      const canSwitch = blockIndex + 1 === 0 && failoverRetries < MID_STREAM_FAILOVER_MAX_RETRIES &&
+        !res.writableEnded && !res.destroyed && !client?.gone() && !ctx.accountPinned;
+      if (!canSwitch) throw noticeError;
+      noticeFailover = true;
+      failoverRetries += 1;
+      const failedEmail = ctx.currentAccount?.email || null;
+      logger.warn(`Anthropic 流式日限额静默重试 (${DAILY_LIMIT_RETRY_LOG})：换一个该模型可用的账户重发本轮`, 'ANTHROPIC');
+      let retryResp = null;
+      try {
+        await withPing(async () => {
+          retryResp = await sendRequest(requestBody, {
+            ...upstreamOptions,
+            excludeEmails: failedEmail ? [failedEmail] : []
+          });
+        });
+      } catch (retryError) {
+        // The client went away and its request was ended for it: nothing failed (Qwen2API-4l1).
+        if (isClientGone(retryError)) throw retryError;
+        logger.error('Anthropic 流式日限额重试失败', 'ANTHROPIC', '', retryError);
+        throw noticeError;
+      }
+      if (!retryResp?.status || !retryResp.response) throw noticeError;
+      currentUpstream = retryResp.response;
+      // Stats y un 429 posterior se atribuyen a quien sirvio de verdad.
+      if (retryResp.currentAccount) ctx.currentAccount = retryResp.currentAccount;
+      continue;
+    }
+    attemptsMade += 1;
 
     // 本轮收尾。解析器的尾巴属于这一轮，必须在判定之前放出来。文本通道截断之后例外：
     // 根本不 flush —— 解析器里压着的只是失控那一 push 的残余（半个触发器 / 半截负载），
@@ -1790,6 +1887,13 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     }
     // 缓冲区里可能压着一个最终没能凑成标签的前缀，它是正文，必须放出来。
     emitTextDelta(agentTagStripper.flush());
+
+    // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not an
+    // answer — read with the round over and its text whole. The pair "account + model" is put out of
+    // rotation; the error goes out to the catch of the handler, which closes the stream with the quota's event.
+    assertAnswerIsNotDailyLimitNotice(
+      attemptVisibleText, attemptThinkText, ctx.currentAccount, upstreamModelOf(requestBody)
+    );
 
     if (nativeToolAccumulator) {
       // 回合结束（EOF / [DONE] / 早停）：打开中的原生调用按 round_end 关闭并排出（截断的
@@ -2098,6 +2202,9 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   });
   writeAnthropicEvent(res, 'message_stop', { type: 'message_stop' });
   res.end();
+  if (noticeFailover) {
+    logger.info(`Anthropic 流式日限额静默重试成功 (${DAILY_LIMIT_RETRY_LOG}_ok)：另一账户答复了本轮，客户端未见限额通知`, 'ANTHROPIC');
+  }
   // The stream was delivered to its end. It is what the whole retry goes by to tell its second
   // request's answer from a failure this answered on the way (utils/whole-answer-retry.js).
   return true;
@@ -2293,6 +2400,12 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       error: { type: 'api_error', message: detail }
     });
   }
+
+  // Since Qwen2API-0mj (2026-11-30): an answer that is qwen's daily-limit notice is the limit, not an
+  // answer — the pair "account + model" is put out of rotation, and the catch of the handler answers 429.
+  assertAnswerIsNotDailyLimitNotice(
+    answerContent, attemptThinkingContent, ctx.currentAccount, upstreamModelOf(requestBody)
+  );
 
   if (webSearchInfo) {
     const config = require('../config/index.js');
@@ -2538,6 +2651,11 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       break;
     }
     const retried = answerContent.slice(before.length);
+    // Since Qwen2API-0mj (2026-11-30): a correcting round that ran into the daily-limit notice is the
+    // limit, not a round — as the first one is, above.
+    assertAnswerIsNotDailyLimitNotice(
+      retried, attemptThinkingContent, retryResp.currentAccount || ctx.currentAccount, upstreamModelOf(requestBody)
+    );
     const parsedRetry = textRunaway?.cutRule()
       ? settledStreamedRound()
       : parseToolCallsFromText(retried, { allowedToolNames, toolSchemas });
@@ -2724,9 +2842,15 @@ const handleAnthropicMessages = async (req, res) => {
   // Fuera del try a proposito: el catch necesita saber QUE cuenta sirvio la peticion para
   // poder sacarla de la rotacion cuando el fallo es "sin cuota". Dentro del bloque no la ve.
   let currentAccount = null;
+    // Since Qwen2API-0mj (2026-11-30): the upstream model of the request, for the quota mark the catch
+    // below writes — "account + model". Known once the body is built; null before and for a request that names none.
+    let quotaModel = null;
   // Tambien fuera: el catch decide si olvidar un prefijo de historial reutilizado.
   let upstreamResp = null;
   let contextPrefixKey = null;
+  // Since Qwen2API-0mj (2026-11-30): the account the request is bound to, if any — the one its pictures were
+  // uploaded from (Qwen2API-fjk); no other account can serve it, so the daily-limit notice is not asked again.
+  let pinnedAccount = null;
   // Vigilado hasta el final de la respuesta: un cliente que se va se lleva su
   // upstream, por la senal de req y de su socket (utils/client-gone.js).
   const client = watchClient(req);
@@ -2738,7 +2862,8 @@ const handleAnthropicMessages = async (req, res) => {
   const wholeAnswer = createWholeAnswerRetry({
     client,
     streamed: !!req.body?.stream,
-    spoken: req.body?.stream ? () => res.headersSent === true : null
+    spoken: req.body?.stream ? () => res.headersSent === true : null,
+    pinned: () => pinnedAccount !== null
   });
   // Whether the attempt being answered warned the client of a context it had to cut
   // (utils/request.js#contextCompacted): the warning is set as the attempt is answered, and taken back
@@ -2757,6 +2882,8 @@ const handleAnthropicMessages = async (req, res) => {
 
     const built = await buildInternalRequest(req.body || {}, client);
     const { body, hasTools, historyToolCalls, toolChoice, allowedToolNames, toolSchemas, model } = built;
+    quotaModel = upstreamModelOf(body);
+    pinnedAccount = built.uploadAccount || null;
     contextPrefixKey = built.contextPrefixKey || null;
 
     // Sin tools el contexto puede compactarse si el adjunto falla; con tools NO: un agente
@@ -2828,6 +2955,9 @@ const handleAnthropicMessages = async (req, res) => {
         toolSchemas,
         requestBody: body,
         currentAccount,
+        // Since Qwen2API-0mj (2026-11-30): no other account can serve this request — the stream's switch for the
+        // daily-limit notice is not made.
+        accountPinned: pinnedAccount !== null,
         upstreamOptions,
         client
       };
@@ -2867,7 +2997,8 @@ const handleAnthropicMessages = async (req, res) => {
     if (!error?.accountFailureRecorded) {
       noteRateLimitedAccount(
         error,
-        error?.failedAccountEmail ? { email: error.failedAccountEmail } : currentAccount
+        error?.failedAccountEmail ? { email: error.failedAccountEmail } : currentAccount,
+        quotaModel
       );
     }
     // Un prefijo de historial reutilizado pudo ser la causa (file_id que Qwen ya no
@@ -2875,7 +3006,10 @@ const handleAnthropicMessages = async (req, res) => {
     // ContextExternalizationError nunca llega aqui con contextPrefixReused. Un chat
     // challenge tampoco culpa al prefijo: Qwen rechazo antes de leerlo, y olvidarlo haria
     // que cada reintento del cliente volviera a subir y parsear el historial entero.
-    if (upstreamResp?.contextPrefixReused && error instanceof UpstreamResponseError && !isWafChallengeError(error)) {
+    // Since Qwen2API-0mj (2026-11-30): the daily-limit notice neither — qwen answered it without
+    // reading the history (14 prompt tokens against 1306 of an answer, measured live).
+    if (upstreamResp?.contextPrefixReused && error instanceof UpstreamResponseError &&
+        !isWafChallengeError(error) && !(error instanceof DailyLimitNoticeError)) {
       invalidateContextPrefix(contextPrefixKey);
     }
     if (!res.headersSent) {

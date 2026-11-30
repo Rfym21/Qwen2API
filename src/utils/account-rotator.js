@@ -4,6 +4,16 @@ const { logger } = require('./logger')
  * 账户轮询管理器
  * 负责账户的轮询选择和负载均衡
  */
+// The key of a quota mark that covers the whole account: what a mark without a model is (Qwen2API-0mj).
+const ALL_MODELS = '*'
+
+// A model name as the second-level key of a quota mark: trimmed and lower case, so that the mark a
+// controller writes and the one a selection reads are the same entry whatever case the client used.
+const quotaModelKey = (model) => {
+  const name = typeof model === 'string' ? model.trim().toLowerCase() : ''
+  return name || ALL_MODELS
+}
+
 class AccountRotator {
   constructor(isTokenValid = token => Boolean(token)) {
     this.isTokenValid = isTokenValid
@@ -14,7 +24,10 @@ class AccountRotator {
     this.lastErrorAt = new Map() // 最近一次错误的时间戳（用于 UI warn 指示，含 HTTP 4xx/5xx）
     this.lastErrorCode = new Map() // 最近一次错误码（HTTP status 或 transport err.code）
     this.cooldownStartedAt = new Map() // 进入 cooldown 的起始时间戳（failureCounts 达阈值时刻）
-    this.quotaCooldownUntil = new Map() // 日额度耗尽的账户 -> 解禁时间戳（见 recordQuotaExhausted）
+    // 日额度耗尽的账户 -> 解禁时间戳（见 recordQuotaExhausted）。Since Qwen2API-0mj (2026-11-30) the
+    // second level is per MODEL: email -> (model -> timestamp), with the key ALL_MODELS for the whole
+    // account. The limit is counted by qwen per model, so an account out of one still serves the others.
+    this.quotaCooldownUntil = new Map()
     this.maxFailures = 3 // 最大失败次数
     this.cooldownPeriod = 5 * 60 * 1000 // 5分钟冷却期
     // 额度耗尽的默认静默期。上游给了 `data.num`（小时）时用那个，这是没给时的回退。
@@ -44,16 +57,21 @@ class AccountRotator {
   /**
    * 获取下一个可用的账户对象
    * @param {string[]} excludedEmails - Accounts already attempted in this request
+   * @param {string|null} [model] - The upstream model the request is for, as the request body names
+   *   it (after model-map and parserModel): an account whose quota mark is for ANOTHER model still
+   *   serves this one. Without a model, an account with a whole-account mark in force is passed over,
+   *   as before; a per-model mark does not keep it from a caller that names no model (Qwen2API-0mj,
+   *   _isAccountAvailable).
    * @returns {Object|null} 账户对象或 null
    */
-  getNextAccount(excludedEmails = []) {
+  getNextAccount(excludedEmails = [], model = null) {
     if (this.accounts.length === 0) {
       logger.error('没有可用的账户', 'ACCOUNT')
       return null
     }
 
     const excluded = new Set(excludedEmails)
-    const availableAccounts = this._getAvailableAccounts().filter(account => !excluded.has(account.email))
+    const availableAccounts = this._getAvailableAccounts(model).filter(account => !excluded.has(account.email))
     if (availableAccounts.length === 0) {
       logger.warn('没有未排除且可用的账户，停止重试', 'ACCOUNT')
       return null
@@ -156,20 +174,48 @@ class AccountRotator {
    * 把同一个死账户发回轮询，每一轮再烧一次。
    * @param {string} email - 邮箱地址
    * @param {number|null} [retryAfterSeconds] - 上游给的真实等待（秒），没有则用默认静默期
+   * @param {string|null} [model] - The upstream model the limit was hit for, as the request body names
+   *   it. Since Qwen2API-0mj (2026-11-30) the mark is for the pair "account + model": the account's
+   *   other models stay in rotation. Without a model the whole account is marked, as before.
    */
-  recordQuotaExhausted(email, retryAfterSeconds = null) {
+  recordQuotaExhausted(email, retryAfterSeconds = null, model = null) {
     if (!email) return
     const seconds = Number(retryAfterSeconds)
     const waitMs = Number.isFinite(seconds) && seconds > 0
       ? seconds * 1000
       : this.quotaCooldownPeriod
-    this.quotaCooldownUntil.set(email, Date.now() + waitMs)
+    const key = quotaModelKey(model)
+    if (!this.quotaCooldownUntil.has(email)) this.quotaCooldownUntil.set(email, new Map())
+    this.quotaCooldownUntil.get(email).set(key, Date.now() + waitMs)
     this.lastErrorAt.set(email, Date.now())
     this.lastErrorCode.set(email, 'RateLimited')
     logger.warn(
-      `账户 ${email} 额度已耗尽，暂停轮询 ${Math.round(waitMs / 60000)} 分钟`,
+      key === ALL_MODELS
+        ? `账户 ${email} 额度已耗尽，暂停轮询 ${Math.round(waitMs / 60000)} 分钟`
+        : `账户 ${email} 模型 ${key} 额度已耗尽，该模型暂停轮询 ${Math.round(waitMs / 60000)} 分钟`,
       'ACCOUNT'
     )
+  }
+
+  /**
+   * The quota marks of an account that are in force now, as a Map model -> timestamp; null when it
+   * has none. A mark whose time is up is dropped here — the only place a mark ends (see resetFailures).
+   * @param {string} email - 邮箱地址
+   * @returns {Map<string, number>|null}
+   * @private
+   */
+  _quotaMarksInForce(email) {
+    const marks = this.quotaCooldownUntil.get(email)
+    if (!marks) return null
+    const now = Date.now()
+    for (const [key, until] of marks) {
+      if (now >= until) marks.delete(key)
+    }
+    if (marks.size === 0) {
+      this.quotaCooldownUntil.delete(email)
+      return null
+    }
+    return marks
   }
 
   /**
@@ -188,25 +234,34 @@ class AccountRotator {
 
   /**
    * 获取账户统计信息
+   * Told without a model, so the careful ones (Qwen2API-0mj): an account with ANY quota mark in force is
+   * `available: false` here, and counted so, while it still serves the requests of its other models.
+   * `quotaCooldownEndsAt` is the latest end among the marks in force — null without one — and
+   * `quotaCooldowns` lists those marks, each with the model it is for (ALL_MODELS for the account).
    * @returns {Object} 统计信息
    */
   getStats() {
     const total = this.accounts.length
-    const available = this._getAvailableAccounts().length
+    const available = this.accounts.filter(account => this._isAccountAvailable(account, null, true)).length
     const inCooldown = total - available
     
     const usageStats = {}
     this.accounts.forEach(account => {
       const email = account.email
       const cooldownStart = this.cooldownStartedAt.get(email)
+      const quotaMarks = this._quotaMarksInForce(email)
+      const quotaEnds = quotaMarks ? [...quotaMarks.values()] : []
       usageStats[email] = {
         failures: this.failureCounts.get(email) || 0,
         lastUsed: this.lastUsedTimes.get(email) || null,
-        available: this._isAccountAvailable(account),
+        available: this._isAccountAvailable(account, null, true),
         lastErrorAt: this.lastErrorAt.get(email) || null,
         lastErrorCode: this.lastErrorCode.get(email) || null,
         cooldownEndsAt: cooldownStart ? cooldownStart + this.cooldownPeriod : null,
-        quotaCooldownEndsAt: this.quotaCooldownUntil.get(email) || null
+        quotaCooldownEndsAt: quotaEnds.length > 0 ? Math.max(...quotaEnds) : null,
+        quotaCooldowns: quotaMarks
+          ? [...quotaMarks].map(([model, until]) => ({ model, cooldownEndsAt: until }))
+          : []
       }
     })
 
@@ -221,30 +276,38 @@ class AccountRotator {
 
   /**
    * 获取可用账户列表
+   * @param {string|null} [model] - As getNextAccount takes it
    * @private
    */
-  _getAvailableAccounts() {
-    return this.accounts.filter(account => this._isAccountAvailable(account))
+  _getAvailableAccounts(model = null) {
+    return this.accounts.filter(account => this._isAccountAvailable(account, model))
   }
 
   /**
    * 检查账户是否可用
    * @param {Object} account - 账户对象
+   * @param {string|null} [model] - The upstream model the account is wanted for (Qwen2API-0mj): a mark
+   *   for the whole account, or one for that model, keeps it out. Asked without a model, only the mark for
+   *   the whole account does: a caller that names no model — the catalog of models, the image and video
+   *   road — is served by an account that is out of a chat model's limit, as it was before the limit was
+   *   counted per model. (Otherwise, once every account met the notice for the model most asked for, those
+   *   callers would have had no account at all.) The five-minute cooldown for transport failures stays on
+   *   the whole account.
+   * @param {boolean} [anyMark] - The careful view of getStats: any mark in force keeps the account out
    * @returns {boolean} 是否可用
    * @private
    */
-  _isAccountAvailable(account) {
+  _isAccountAvailable(account, model = null, anyMark = false) {
     if (!this.isTokenValid(account.token)) {
       return false
     }
 
     // 额度流放优先于一切：这个账户对上游来说今天已经没有配额，再选它就是白烧一轮。
-    const quotaUntil = this.quotaCooldownUntil.get(account.email)
-    if (quotaUntil) {
-      if (Date.now() < quotaUntil) {
-        return false
-      }
-      this.quotaCooldownUntil.delete(account.email)
+    const quotaMarks = this._quotaMarksInForce(account.email)
+    const wanted = quotaModelKey(model)
+    if (quotaMarks && (anyMark || quotaMarks.has(ALL_MODELS) ||
+        (wanted !== ALL_MODELS && quotaMarks.has(wanted)))) {
+      return false
     }
 
     // 基于 cooldownStartedAt（显式标记）而非 lastUsedTimes——
@@ -260,6 +323,28 @@ class AccountRotator {
     }
 
     return true
+  }
+
+  /**
+   * Since Qwen2API-0mj (2026-11-30): every account with a valid token is kept out for `model` by a quota
+   * mark — for how long, at the least: the ms until the soonest of those marks ends. Null when some account
+   * with a valid token is not kept out by a quota mark (whatever else may keep it out), and when there is no
+   * such account at all: then a request that got no account did not get it for the quota's sake.
+   * @param {string|null} [model] - As getNextAccount takes it
+   * @returns {number|null}
+   */
+  quotaWaitMs(model = null) {
+    const wanted = quotaModelKey(model)
+    let soonest = null
+    for (const account of this.accounts) {
+      if (!this.isTokenValid(account.token)) continue
+      const marks = this._quotaMarksInForce(account.email)
+      if (!marks) return null
+      const until = marks.has(ALL_MODELS) ? marks.get(ALL_MODELS) : (wanted !== ALL_MODELS ? marks.get(wanted) : undefined)
+      if (until === undefined) return null
+      soonest = soonest === null ? until : Math.min(soonest, until)
+    }
+    return soonest === null ? null : Math.max(0, soonest - Date.now())
   }
 
   /**
@@ -328,5 +413,8 @@ class AccountRotator {
     this.quotaCooldownUntil.clear()
   }
 }
+
+// The key of a whole-account quota mark, for whoever reads `quotaCooldowns` (Qwen2API-0mj).
+AccountRotator.ALL_MODELS = ALL_MODELS
 
 module.exports = AccountRotator

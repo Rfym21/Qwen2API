@@ -32,16 +32,21 @@ const HTTP_URL_REGEX = /^https?:\/\//i
  * account's store, and the chat was made on another's — which is not told to look there.
  *
  * Nothing is taken until `get()` is first asked; from then on every `get()` gives the same.
+ * Since Qwen2API-0mj (2026-11-30) the account is taken for the request's model when the caller knows
+ * it: the chat is made on this account too, so an account out of ANOTHER model's limit will do, and
+ * one that every account has a mark for does not leave a request without an account. Without a model
+ * an account with any mark in force is passed over, as before.
+ * @param {string|null} [model] - The upstream model of the request, as its body names it
  * @returns {{get: () => object|null, chosen: () => object|null}}
  *   `get()` gives the account to upload on, taking it if it was not taken yet;
  *   `chosen()` is the account once taken, null if none was — a request that uploaded
  *   nothing leaves the choice of its chat's account where it always was.
  */
-const oneAccountForRequest = () => {
+const oneAccountForRequest = (model = null) => {
     let account
     return {
         get: () => {
-            if (account === undefined) account = accountManager.getAccount()
+            if (account === undefined) account = accountManager.getAccount([], model)
             return account
         },
         chosen: () => account || null

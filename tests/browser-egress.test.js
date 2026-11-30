@@ -1911,7 +1911,8 @@ test('a 429 from qwen.ai is the quota, with its Retry-After, as it is on the dir
 
     const { value: result, charged } = await charging(() => sendChatRequest(BODY, { currentAccount: account }))
     assert.deepEqual(result.failure, { rateLimited: true, overloaded: false, status: 429, retryAfter: 7 })
-    assert.deepEqual(charged, [['recordAccountQuotaExhausted', EMAIL, 7]])
+    // The mark is for the pair "account + model" — the model the body names (Qwen2API-0mj).
+    assert.deepEqual(charged, [['recordAccountQuotaExhausted', EMAIL, 7, MODEL]])
     assert.equal(worker.count('/renew'), 0)
 })
 
@@ -4393,9 +4394,10 @@ for (const surface of SURFACES) {
             assert.equal(chatsNew().length, 1, `${status}: the request is not made again`)
             assert.equal(completionsCalls().length, 1, String(status))
             // As before: the 429 is the quota, with its status, and puts the account on its cooldown; the
-            // rest is the unclassified refusal, with the account's warn mark and nothing more.
+            // rest is the unclassified refusal, with the account's warn mark and nothing more. Since
+            // Qwen2API-0mj the quota mark names the request's model: "account + model", not the whole account.
             assert.equal(res.statusCode, status === 429 ? 429 : NOT_RETRIED[surface.name].upstream_5xx[0], String(status))
-            assert.deepEqual(charged, [status === 429 ? ['recordAccountQuotaExhausted', EMAIL, null] : ['recordAccountError', EMAIL, status]], String(status))
+            assert.deepEqual(charged, [status === 429 ? ['recordAccountQuotaExhausted', EMAIL, null, MODEL] : ['recordAccountError', EMAIL, status]], String(status))
         }
     })
 

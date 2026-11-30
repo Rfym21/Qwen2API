@@ -652,11 +652,15 @@ router.post('/forceRefreshAllAccounts', adminKeyVerify, async (req, res) => {
  *     lastUsed: number|null,
  *     stats: { chat: {input,output}, cli: {calls,input,output} },
  *     cliRequestNumber: number,
- *     status: { kind: string, cli: string, cooldownEndsAt: number|null, lastErrorAt: number|null, lastErrorCode: string|number|null }
- *   }>,
+ *     status: { kind: string, cli: string, cooldownEndsAt: number|null, lastErrorAt: number|null, lastErrorCode: string|number|null,
+ *               quotaCooldowns: Array<{model: string, cooldownEndsAt: number}> }
+ *   }],
  *   cliQuotaLimit: number
  * }}
  * lastUsed — when the rotator took the account last, in ms; null: not once since the app's start
+ * quotaCooldowns — since Qwen2API-0mj (2026-11-30): the quota marks in force, each with the upstream
+ *   model it is for ('*' — the whole account). kind and cooldownEndsAt stay as they were: any mark in
+ *   force shows the account as `cooldown` until the latest of them ends.
  */
 router.get('/accountStats', adminKeyVerify, async (req, res) => {
   try {

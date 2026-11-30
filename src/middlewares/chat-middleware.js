@@ -232,8 +232,9 @@ const processRequestBody = async (req, res, next) => {
     // 处理 messages 参数 : 消息历史（返回 OpenAI 格式消息数组）
     // The account this request is made on, taken once for all of it: a picture is uploaded
     // from its page, and the chat is made on it too (Qwen2API-fjk). Nothing is taken for a
-    // request that uploads nothing.
-    const uploadAccount = oneAccountForRequest()
+    // request that uploads nothing. Since Qwen2API-0mj (2026-11-30) it is taken for the request's
+    // model — the name the body sent upstream carries.
+    const uploadAccount = oneAccountForRequest(body.model)
     // Watched while the pictures of the request are uploaded: a client that goes away takes
     // the upload with it, and nothing is asked of qwen.ai for it (Qwen2API-4l1). The
     // controller watches the same request again for the answer.

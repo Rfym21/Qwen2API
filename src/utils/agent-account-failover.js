@@ -1,11 +1,18 @@
 const { isRateLimitError, noteRateLimitedAccount } = require('./upstream-error')
 
-function recordFailedAccount(error, account) {
+/**
+ * @param {Error} error - The failure the account's answer ended in
+ * @param {{email?: string}|null} account - The account that served
+ * @param {string|null} [model] - The upstream model of the request (upstream-error.js#upstreamModelOf).
+ *   Since Qwen2API-0mj (2026-11-30) a quota failure marks the pair "account + model"; without a
+ *   model the whole account, as before.
+ */
+function recordFailedAccount(error, account, model = null) {
   // Errors are logged; never attach the account object containing its token/password.
   error.failedAccountEmail = account?.email || null
   // A chat challenge follows Qwen's load, not the account: nothing to record against it.
   if (isRateLimitError(error)) {
-    error.accountFailureRecorded = noteRateLimitedAccount(error, account)
+    error.accountFailureRecorded = noteRateLimitedAccount(error, account, model)
   }
 }
 

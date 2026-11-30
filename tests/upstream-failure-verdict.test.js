@@ -112,13 +112,19 @@ test('sin cuenta utilizable sale 503 y conserva la razon', async () => {
   assert.ok(result.message, 'la razon concreta sigue viajando al cliente')
 })
 
-test('la cuenta que recibe el 429 deja de repartirse: cuota agotada', async () => {
+test('la cuenta que recibe el 429 deja de repartirse para ese modelo: cuota agotada', async () => {
   const result = await withPost(async () => { throw httpFailure(429) }, () => send())
   assert.equal(result.failure.rateLimited, true)
 
+  // Since Qwen2API-0mj (2026-11-30) the mark is for the pair "account + model": the request named its
+  // model, so the account is out of that model's sorteo —
   assert.equal(
-    accountManager.getAccount(),
+    accountManager.getAccount([], BODY.model),
     null,
-    'una cuenta en cuota agotada no vuelve a salir en el sorteo'
+    'una cuenta en cuota agotada de ese modelo no vuelve a salir en su sorteo'
   )
+  // — and serves another model, and a caller that names no model (the catalog, the image road), as before
+  // the limit was counted per model.
+  assert.equal(accountManager.getAccount([], 'another-model')?.email, ACCOUNT.email)
+  assert.equal(accountManager.getAccount()?.email, ACCOUNT.email)
 })
