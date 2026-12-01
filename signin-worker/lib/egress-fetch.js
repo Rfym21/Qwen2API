@@ -771,12 +771,69 @@ function isRefusal(payload) {
  */
 const shownCode = payload => quoted(masked(refusalCode(payload)), 80).trim()
 
+// Since Qwen2API-27f (2026-12-01) the line says too what qwen.ai said of a refusal, where the body
+// has a message. On prod chats/new was refused as `unauthorized` for thirteen hours on end, and the
+// line read ` — code unauthorized` and nothing more: why it was refused was to be read nowhere, for
+// of the body of a 2xx refusal the line quotes nothing else. Of the body of an answer that is no 2xx
+// it quotes the start already, so the message is not said twice there.
+
+// The keys a message of qwen.ai's travels in, whatever their case, on the answer, on its data, on
+// its error and on its result. The first one that holds text is the message. A `details` or a
+// `description` is not read: what travels under those was kept off the line since Qwen2API-0c6, as
+// it may be the platform's own.
+const MESSAGE_NAME = /^(?:message|msg|errormessage|errmsg)$/i
+const MESSAGE_PLACES = [null, 'data', 'error', 'result']
+
+/** The message a refusal's body carries, as it stands; '' when it carries none. */
+function refusalMessage(payload) {
+    if (!payload || typeof payload !== 'object') return ''
+    for (const place of MESSAGE_PLACES) {
+        const part = place === null ? payload : payload[place]
+        if (!part || typeof part !== 'object') continue
+        for (const [name, value] of Object.entries(part)) {
+            if (MESSAGE_NAME.test(name) && typeof value === 'string' && value.trim()) return value
+        }
+    }
+    return ''
+}
+
+// An address is never a log line's: an e-mail — the account's, as tools/egress-log-watch.js masks
+// one —; an address of the network, IPv4 or IPv6 — which of qwen.ai is the address a login came from:
+// the proxy's —; any address of the web, whole — a link may carry a token in its path or under a
+// name no pattern knows —; and a number as long as a phone number's or an account number's: seven
+// digits in a run, or more with a plus in front. A date (2026-12-01) is neither, and stays.
+const E_MAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g
+const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g
+// What may be an IPv6 address: hex groups apart by colons. It is one when it has the double colon of the
+// abbreviated form, or four groups or more — a time (12:30:45) has three, and stays.
+const IPV6 = /[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}/g
+const isIpv6 = token => token.includes('::') || (token.match(/[0-9A-Fa-f]{1,4}/g) || []).length >= 4
+const WEB_ADDRESS = /\b(?:https?|wss?):\/\/\S+/gi
+const LONG_NUMBER = /\d{7,}\b|\+\d+(?:[ -]\d+)+\b/g
+// How much of a message the line shows: more than a code, for a message is a sentence.
+const QUOTED_MESSAGE_CHARS = 200
+
+/**
+ * The message of a refusal (refusalMessage), as a log line may show it: one line, short, with no
+ * address in it and nothing that looks like a credential. '' when there is none. A link goes whole,
+ * before the addresses inside it would be read one by one.
+ */
+const shownMessage = payload => quoted(masked(refusalMessage(payload))
+    .replace(WEB_ADDRESS, '<url>')
+    .replace(E_MAIL, '<address>')
+    .replace(IPV6, token => (isIpv6(token) ? '<ip>' : token))
+    .replace(IPV4, '<ip>')
+    .replace(LONG_NUMBER, '<number>'), QUOTED_MESSAGE_CHARS).trim()
+
 /**
  * What the log says of qwen.ai's whole answer beyond its status (Qwen2API-0c6).
  * A refusal that travels in the body of a 2xx is said by its code — that is
  * what told an accepted call from a refused one on 2026-11-26 — or, a refusal
  * that names none, by being one. An answer that is no 2xx is said by its code,
  * its headers (none that could hold a credential) and the start of its body.
+ * Since Qwen2API-27f a refusal in the body of a 2xx that carries a message says it after the
+ * code, in a bracket of its own — ` — code unauthorized (message: …)` —, so that the code
+ * stands on the line as it did.
  * Whether an answer is a WAF challenge page is said beside this (server.js,
  * CHALLENGE_NOTE), not here.
  *
@@ -794,9 +851,13 @@ function answerNote({ status, headers, body }) {
     const accepted = status >= 200 && status < 300
     const refusal = isRefusal(payload)
     const shown = shownCode(payload)
+    // Of a 2xx refusal nothing else of the body is quoted, so its message is (shownMessage); of an answer
+    // that is no 2xx the start of the body is quoted below, message included.
+    const message = refusal && accepted ? shownMessage(payload) : ''
+    const messageNote = message ? ` (message: ${message})` : ''
     const notes = []
-    if (shown && (refusal || !accepted)) notes.push(`code ${shown}`)
-    else if (refusal && accepted) notes.push('refused, no code')
+    if (shown && (refusal || !accepted)) notes.push(`code ${shown}${messageNote}`)
+    else if (refusal && accepted) notes.push(`refused, no code${messageNote}`)
     if (!accepted) {
         const shown = Object.entries(headers || {})
             .filter(([name]) => !PRIVATE_HEADER.test(name))
@@ -930,6 +991,7 @@ function normalizeEgress(body, { chatOrigin, defaultTimeoutMs, maxTimeoutMs }) {
 module.exports = {
     pageCall, pageAbortStream, pageTokenState, pageRefreshToken, readFrontEndVersion, normalizeEgress,
     isChallengePage, isHtmlAnswer, answerNote, CODE_FOR_OUTCOME,
+    refusalMessage, shownMessage,
     ABORT_REASON, STREAM_CHANNEL, STREAM_ABORTS, PAGE_HEADERS, CHALLENGE_HEAD_BYTES,
     // What a stream that was refused in the body of a 2xx says of it (resident-pages.js#stream).
     streamRefusal, isJsonAnswer, REFUSAL_HEAD_BYTES,
