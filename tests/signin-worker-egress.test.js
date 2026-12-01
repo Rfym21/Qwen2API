@@ -1980,8 +1980,10 @@ test('Qwen2API-xun: a refresh qwen.ai refuses under a 200, as it refused the wor
     return { answer: { status: response.status, body: await response.json() }, lines }
   })
   assert.equal(answer.status, 200, lines.join('\n'))
-  // Said as it was said on prod — the code of the refusal on the line, under the status it came.
-  assert.ok(lines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms\)$/.test(line)), lines.join('\n'))
+  // Said as it was said on prod — the code of the refusal on the line, under the status it came. The refresh may have
+  // waited for a page's load first, and the line says so then (as the test of the 401 below reads it): the gate of
+  // Qwen2API-27f read this red once in four runs on that suffix.
+  assert.ok(lines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms(?:, after a wait of \d+ ms)?\)$/.test(line)), lines.join('\n'))
   // The refresh was asked for, and the call went out after it, on the token the page had...
   assert.deepEqual(asked.map(call => call.url), [REFRESH, `${CHAT}/api/v2/chats/new`])
   assert.equal(asked[1].init.headers.authorization, 'Bearer page-access-token')
