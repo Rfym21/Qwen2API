@@ -52,6 +52,7 @@ const upstreamError = require('../src/utils/upstream-error')
 const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG, DailyLimitNoticeError, withQuotaWait, describeUpstreamFailure } = upstreamError
 const { createWholeAnswerRetry, setWholeAnswerRetryForTests, WHOLE_ANSWER_RETRY_BUDGET_MS, DAILY_LIMIT_SWITCHES_MAX } = require('../src/utils/whole-answer-retry')
 const { oneAccountForRequest } = require('../src/utils/chat-helpers')
+const { runOpenAIAgentTurn } = require('../src/utils/openai-agent-runtime')
 const config = require('../src/config/index.js')
 const { logger } = require('../src/utils/logger')
 // What the Anthropic handler asks the request module to forget of a reused history prefix.
@@ -1347,6 +1348,27 @@ describe('Qwen2API-jy9: the notice is switched while another account is left for
     } finally {
       config.agentTurnMaxAttempts = before
     }
+  })
+
+  // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the failover passes over the accounts whose session refused the request too
+  // (utils/whole-answer-retry.js#refusedSessions) — filled, that list is the subject of tests/session-refused-retry.test.js. Here the
+  // one case that is the runtime's own: told to pass an account over, the manager hands it back all the same — it is not switched to.
+  it('the agent road: a manager that hands back an account the request was refused by, told to pass it over — the runtime does not switch to it: the notice’s error goes out as it is', async () => {
+    const getAccount = accountManager.getAccount
+    const asked = []
+    accountManager.getAccount = (excluded, model) => { asked.push([...excluded]); return THIRD }
+    const sent = []
+    try {
+      await assert.rejects(runOpenAIAgentTurn(streamOf(notice()), {
+        has_tools: true, allowed_tool_names: ['get_time'], tool_choice: 'auto', currentAccount: FIRST, requestBody: { model: MAX, messages: MESSAGES },
+        wholeAnswerRetry: { refusedSessions: () => [THIRD.email], takeNoticeSwitch: () => true },
+        sendChatRequest: async (body, options) => { sent.push(options); return { status: true, response: streamOf(agentAnswer()), currentAccount: THIRD } }
+      }), error => error instanceof DailyLimitNoticeError)
+    } finally {
+      accountManager.getAccount = getAccount
+    }
+    assert.deepEqual(asked, [[FIRST.email, THIRD.email]], 'the manager was told to pass over the account that gave the notice, and the one that refused')
+    assert.deepEqual(sent, [], 'no switch to an account the request was refused by')
   })
 
   it('/v1/messages stream: a notice switch and the failover of a mid-stream break are counted apart — a stream gets both', async () => {

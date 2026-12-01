@@ -44,6 +44,16 @@ const normalizeOpenAIFinishReason = (upstreamReason, upstreamCompleted) => {
     return upstreamCompleted ? 'stop' : null
 }
 
+// Since Qwen2API-jjw (2026-12-01): the accounts whose session refused a request so far, for a resend of a handler's own to
+// pass over (utils/whole-answer-retry.js#refusedSessions) — the empty-output compensation, with a stream and without. The
+// resend takes an account itself, and the rotator hands back the least recently used one — the account that refused a
+// moment ago, once the whole retry switched the request away from it: asked again, it refused again, and the client got
+// the 502 of the refusal. Nothing when there are none: the options travel as they always did.
+const passOverRefusedSessions = options => {
+    const refused = options.wholeAnswerRetry?.refusedSessions?.() || []
+    return refused.length ? { excludeEmails: [...refused] } : {}
+}
+
 const writeOpenAIStreamError = (res, message, code = 'upstream_incomplete', type = 'upstream_stream_error', retryAfterSeconds = null) => {
     const error = { message, type, code }
     // Gemelo de anthropic.js#writeAnthropicError: con las cabeceras ya enviadas no hay
@@ -669,15 +679,6 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
         let pendingImageMarkdownList = []
 
         const requestSender = options.sendChatRequest || sendChatRequest
-        // Since Qwen2API-jjw (2026-12-01): the accounts whose session refused this request so far, for a resend of this
-        // handler's to pass over (utils/whole-answer-retry.js#refusedSessions). The resend takes an account itself, and
-        // the rotator hands back the least recently used one — the account that refused a moment ago, once the whole
-        // retry switched the request away from it: asked again, it refused again, and the client got the 502 of the
-        // refusal. Nothing when there are none: the options travel as they always did.
-        const passOver = () => {
-            const refused = options.wholeAnswerRetry?.refusedSessions?.() || []
-            return refused.length ? { excludeEmails: [...refused] } : {}
-        }
         let upstreamFinishReason = null
         let upstreamCompleted = false
         let upstreamEventCount = 0
@@ -926,7 +927,7 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
                 // compactar ni reutilizar el prefijo de historial y quema un parse mas.
                 const retryResp = await requestSender(retryBody, {
                     ...options.upstreamOptions,
-                    ...passOver()
+                    ...passOverRefusedSessions(options)
                 })
                 if (retryResp.status && retryResp.response) {
                     upstreamFinishReason = null
@@ -1075,15 +1076,6 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
         let pendingImageMarkdownList = []
 
         const requestSender = options.sendChatRequest || sendChatRequest
-        // Since Qwen2API-jjw (2026-12-01): the accounts whose session refused this request so far, for a resend of this
-        // handler's to pass over (utils/whole-answer-retry.js#refusedSessions). The resend takes an account itself, and
-        // the rotator hands back the least recently used one — the account that refused a moment ago, once the whole
-        // retry switched the request away from it: asked again, it refused again, and the client got the 502 of the
-        // refusal. Nothing when there are none: the options travel as they always did.
-        const passOver = () => {
-            const refused = options.wholeAnswerRetry?.refusedSessions?.() || []
-            return refused.length ? { excludeEmails: [...refused] } : {}
-        }
         let upstreamFinishReason = null
         let upstreamCompleted = false
         let upstreamEventCount = 0
@@ -1230,7 +1222,7 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
             try {
                 const retryResp = await requestSender(retryBody, {
                     ...options.upstreamOptions,
-                    ...passOver()
+                    ...passOverRefusedSessions(options)
                 })
                 if (retryResp.status && retryResp.response) {
                     const before = fullContent
