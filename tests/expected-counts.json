@@ -1,6 +1,6 @@
 {
-  "tests": 2481,
-  "suites": 175,
+  "tests": 2534,
+  "suites": 182,
   "note": "Authoritative count. Verify with the per-file sum in AGENTS.md (\"The test gate\"). The -a on that grep is load-bearing: tool-prompt.test.js emits bytes that make grep call the stream binary, and without -a its whole summary line — 133 tests — is silently dropped from the sum.",
-  "updated": "2026-11-30"
+  "updated": "2026-12-01"
 }
