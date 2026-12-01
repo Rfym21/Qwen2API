@@ -83,6 +83,8 @@ async function main() {
   }))
   let chatCreationFailure = null
   let chatCreationRequests = 0
+  // The account of each chats/new since the scenario last cleared it, in order.
+  const chatsNewAccounts = []
   let signInRequests = 0
   const refusalSecret = 'private-upstream-refusal-fixture'
   let completionRequests = 0
@@ -111,11 +113,23 @@ async function main() {
       }] }))
     } else if (pathname === '/api/v2/chats/new') {
       chatCreationRequests += 1
-      if (chatCreationFailure) {
+      // The account whose token the call carries — the direct road sends the account's —, told by the id in it.
+      let accountName = null
+      try {
+        const payload = String(request.headers.authorization || '').replace(/^Bearer /, '').split('.')[1]
+        accountName = payload ? JSON.parse(Buffer.from(payload, 'base64url').toString()).id : null
+      } catch { /* no token of the smoke's shape: no account */ }
+      chatsNewAccounts.push(accountName)
+      // A session qwen.ai refused (Qwen2API-27f): to every account, or — `first-of-a-pair` — to the first call of a
+      // request only, the switch's second call being answered.
+      const sessionRefused = chatCreationFailure === 'unauthorized' ||
+        (chatCreationFailure === 'first-of-a-pair' && chatsNewAccounts.length % 2 === 1)
+      if (sessionRefused) {
         response.setHeader('Set-Cookie', `private=${refusalSecret}`)
-        if (chatCreationFailure === 'unauthorized') {
-          return response.end(JSON.stringify({ success: false, data: { code: 'unauthorized', details: refusalSecret } }))
-        }
+        return response.end(JSON.stringify({ success: false, data: { code: 'unauthorized', details: refusalSecret } }))
+      }
+      if (chatCreationFailure === 'waf') {
+        response.setHeader('Set-Cookie', `private=${refusalSecret}`)
         response.setHeader('Content-Type', 'text/html')
         return response.end(`<html><meta name="aliyun_waf_aa" content="${refusalSecret}"></html>`)
       }
@@ -336,15 +350,19 @@ async function main() {
     console.log('PASS: upload authentication, malformed multipart, field limits, and responsiveness')
 
     // Real HTTP against this local stub, with isolated accounts/data: no Qwen traffic.
-    for (const [mode, code, status] of [
-      ['unauthorized', 'upstream_session_unauthorized', 502],
-      ['waf', 'upstream_waf_challenge', 503]
+    // A session qwen.ai refused is the account's, not the request's (Qwen2API-27f): the request is asked again
+    // from its start with another account — once for each of the smoke's accounts, each refused here; with no
+    // account left to switch to, the client gets the refusal it always got. A challenge is not asked again.
+    for (const [mode, code, status, creates] of [
+      ['unauthorized', 'upstream_session_unauthorized', 502, smokeAccounts.length],
+      ['waf', 'upstream_waf_challenge', 503, 1]
     ]) {
       chatCreationFailure = mode
       for (const route of ['/v1/messages', '/v1/chat/completions']) {
         for (const stream of [false, true]) {
           const createsBefore = chatCreationRequests
           const signInsBefore = signInRequests
+          chatsNewAccounts.length = 0
           const refused = await request(route, {
             method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY },
             body: JSON.stringify({ model: MODEL, max_tokens: 16, stream, messages: [{ role: 'user', content: 'hello' }] })
@@ -354,7 +372,12 @@ async function main() {
           assert.equal(JSON.parse(text).error.code, code)
           assert.equal(refused.headers.get('retry-after'), null)
           assert.equal(refused.headers.get('set-cookie'), null)
-          assert.equal(chatCreationRequests, createsBefore + 1, 'chat creation must not retry')
+          assert.equal(chatCreationRequests, createsBefore + creates,
+            mode === 'unauthorized' ? 'asked again from the other account, one chats/new an account; both refusing, no more' : 'a challenge is not asked again')
+          if (mode === 'unauthorized') {
+            assert.deepEqual([...chatsNewAccounts].sort(), smokeAccounts.map(account => account.email.split('@')[0]).sort(),
+              'the account that refused is passed over by name: the second chats/new is the other account’s')
+          }
           assert.equal(signInRequests, signInsBefore, 'a refusal must not trigger login/refresh')
           assert.equal(completionRequests, 0, 'generation must not start after a refusal')
           assert.ok(!text.includes(refusalSecret) && !application.logs.includes(refusalSecret), 'raw upstream content must stay private')
@@ -362,8 +385,38 @@ async function main() {
       }
     }
     chatCreationFailure = null
-    console.log('PASS: chat creation categories over HTTP, stream/non-stream, safe logs, no retries or login')
+    console.log('PASS: chat creation categories over HTTP, stream/non-stream, safe logs; a refused session asked again once an account and a challenge not; no login')
 
+    // Since Qwen2API-27f: the first account's session refused, the other account answers — the request is made
+    // again from its start, with the account that refused passed over, and the client never learns of the refusal.
+    chatCreationFailure = 'first-of-a-pair'
+    for (const route of ['/v1/messages', '/v1/chat/completions']) {
+      for (const stream of [false, true]) {
+        const createsBefore = chatCreationRequests
+        const completionsBefore = completionRequests
+        const signInsBefore = signInRequests
+        chatsNewAccounts.length = 0
+        const answered = await request(route, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
+          body: JSON.stringify({ model: MODEL, max_tokens: 16, stream, messages: [{ role: 'user', content: 'Reply OK.' }] })
+        })
+        const text = await answered.text()
+        assert.equal(answered.status, 200, `${route} stream=${stream}: ${text}`)
+        assert.equal(chatCreationRequests, createsBefore + 2, 'refused once, asked again once')
+        assert.equal(chatsNewAccounts.length, 2)
+        assert.notEqual(chatsNewAccounts[0], chatsNewAccounts[1], 'the second chats/new is another account’s')
+        assert.equal(completionRequests, completionsBefore + 1, 'answered by the other account')
+        assert.equal(signInRequests, signInsBefore, 'no password: the direct road only invalidates the refused session')
+        assert.ok(text.includes('OK'), text)
+        assert.ok(!text.includes(refusalSecret) && !application.logs.includes(refusalSecret), 'raw upstream content must stay private')
+      }
+    }
+    chatCreationFailure = null
+    console.log('PASS: a refused session has the request asked again from the other account, the refusing one passed over by name')
+
+    // The completions so far are the switch's four; the next four are the delayed replies' (Qwen2API-27f).
+    const completionsBeforeDelays = completionRequests
     for (const route of ['/v1/messages', '/v1/chat/completions']) {
       const unauthorized = await request(route, {
         method: 'POST', headers: { 'x-api-key': 'invalid-smoke-key' }
@@ -400,7 +453,7 @@ async function main() {
         console.log(`PASS: ${route} stream=${stream}, upstream delay=${replyDelayMilliseconds}ms`)
       }
     }
-    assert.equal(completionRequests, 4, 'Each request must reach the local upstream')
+    assert.equal(completionRequests, completionsBeforeDelays + 4, 'Each request must reach the local upstream')
     failoverMode = true
     replyDelayMilliseconds = 20
     const failoverResponse = await request('/v1/chat/completions', {
@@ -414,7 +467,7 @@ async function main() {
     const failoverEvents = parseServerEvents(await failoverResponse.text())
     assert.ok(!failoverEvents.some(event => event.error))
     assert.equal(failoverEvents.map(event => event.choices?.[0]?.delta?.content || '').join(''), 'OK')
-    assert.equal(completionRequests, 6, 'Agent should retry exactly once after the injected quota failure')
+    assert.equal(completionRequests, completionsBeforeDelays + 6, 'Agent should retry exactly once after the injected quota failure')
     assert.ok(failoverTokens.every(token => smokeAccounts.some(account => account.token === token)))
     assert.equal(new Set(failoverTokens).size, 2, 'Failover must send a different account token upstream')
     console.log('PASS: Agent mid-stream quota failover with distinct account credentials')
@@ -445,7 +498,7 @@ async function main() {
     assert.equal(JSON.parse(challengedAgentText).error.code, 'upstream_unavailable')
     // The quota failover above cooled the other smoke account, so the agent has no account to
     // switch to: one challenged send per request.
-    assert.equal(completionRequests, 8, 'one challenged send each for /v1/messages and the agent')
+    assert.equal(completionRequests, completionsBeforeDelays + 8, 'one challenged send each for /v1/messages and the agent')
     challengeMode = 'html'
     const htmlChallenged = await request('/v1/messages', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY },
@@ -454,7 +507,7 @@ async function main() {
     const htmlChallengedText = await htmlChallenged.text()
     assert.equal(htmlChallenged.status, 529, htmlChallengedText)
     assert.ok(Number(htmlChallenged.headers.get('retry-after')) > 0)
-    assert.equal(completionRequests, 9, 'an HTML challenge is one send, not an empty-answer retry loop')
+    assert.equal(completionRequests, completionsBeforeDelays + 9, 'an HTML challenge is one send, not an empty-answer retry loop')
     challengeMode = false
     console.log('PASS: chat challenge on the first frame is a real 529/503 with Retry-After on streams')
     if (standalone) {

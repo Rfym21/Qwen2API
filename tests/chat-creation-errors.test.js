@@ -62,7 +62,10 @@ const noLeaksOrRetries = (res) => {
 
 test.before(async () => {
   await accountManager._initPromise
-  accountManager.getAccount = () => ACCOUNT
+  // One account in the pool. Since Qwen2API-27f a refused session has the request asked again with the account that
+  // refused passed over by name: asked for an account with this one excluded, the manager has none — as it has none
+  // in a pool of one —, and the request is answered with the refusal it began with. No call to qwen.ai more.
+  accountManager.getAccount = (excluded = []) => (excluded.includes(ACCOUNT.email) ? null : ACCOUNT)
   axios.get = async () => assert.fail('no real GET requests allowed')
   logger.error = (...args) => logs.push(args)
 })

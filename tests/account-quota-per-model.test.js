@@ -526,8 +526,12 @@ describe('the account is taken for the request’s model', () => {
     assert.equal(accountManager.getAccount([], 'qwen-test').email, accounts[1].email)
     assert.equal(accountManager.getAccount([], 'another-model').email, accounts[0].email)
     assert.equal(accountManager.getAccount([], 'a-third-model').email, accounts[2].email, 'the one with no mark at all goes first')
+    // Without a model the per-model marks keep nobody out, and the choice is the rotator's usual one — the least
+    // recently used —, not the marks'. The second account is taken once more first, so that the two are apart by
+    // more than the millisecond between two lines: the gate of Qwen2API-27f read this red once in four runs.
+    assert.equal(accountManager.getAccount([accounts[0].email, accounts[2].email])?.email, accounts[1].email)
     assert.equal(accountManager.getAccount([accounts[2].email])?.email, accounts[0].email,
-      'without a model the per-model marks keep nobody out: the first of the list, as before the marks')
+      'the one taken before is the least recently used, as before the marks')
   })
 
   it('sendChatRequest takes the account for the body’s model, before anything is sent', async () => {

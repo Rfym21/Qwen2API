@@ -22,6 +22,8 @@ const config = require('../src/config')
 const store = require('../src/utils/v2-session-store')
 const sessionPersistence = require('../src/utils/v2-session-persistence')
 const accountManager = require('../src/utils/account')
+// The rotator's class, for the clock of its mark of a refused session (Qwen2API-27f).
+const AccountRotator = require('../src/utils/account-rotator')
 const browserEgress = require('../src/utils/browser-egress')
 const transport = require('../src/utils/impersonate-transport')
 const { generateChatID, sendChatRequest } = require('../src/utils/request')
@@ -843,52 +845,87 @@ const withRecoveryClock = async fn => {
     }
 }
 
-test('an account nothing helps backs off: every sign-in that does not stick doubles the wait, up to the refresh cadence', { timeout: 10000 }, async () => {
-    await withRecoveryClock(async advance => {
+// Since Qwen2API-27f (2026-12-01): the doubling of the wait is as it was (Qwen2API-cke); on top of it, two sign-ins in
+// a row whose session is refused put the account out of rotation for half an hour — taken by no request but the mark's
+// probe, and nothing recovering its session by password —, and once that is over one refused sign-in puts it out again.
+// The mark has a clock of its own (account-rotator.js#setSessionClockForTests): moved here with the recovery's.
+test('an account nothing helps backs off — every sign-in that does not stick doubles the wait — and after two in a row is out of rotation for half an hour: a probe every five minutes, by no password (Qwen2API-27f)', { timeout: 10000 }, async () => {
+    await withRecoveryClock(async advanceRecovery => {
         config.sessionReloginMinIntervalMs = 60000
         const account = givenAccount()
         worker.script.egress = () => unauthorized()
         // A dead profile: every recovery is a password login, and qwen.ai refuses its session again.
         worker.script.renew = () => refused(404, 'no_profile')
         const fail = () => assert.rejects(generateChatID(account.token, MODEL, account), { code: 'upstream_session_unauthorized' })
-        const loginsFor = async advanceMs => {
-            const before = worker.count('/session')
-            advance(advanceMs)
-            await fail()
-            await until(() => sessionPersistence.renewals.size === 0)
-            return worker.count('/session') - before
+        const wall = { now: Date.now() }
+        AccountRotator.setSessionClockForTests(() => wall.now)
+        try {
+            const advance = ms => { advanceRecovery(ms); wall.now += ms }
+            const settle = async () => { await fail(); await until(() => sessionPersistence.renewals.size === 0) }
+            const loginsFor = async advanceMs => {
+                const before = worker.count('/session')
+                advance(advanceMs)
+                await settle()
+                return worker.count('/session') - before
+            }
+            // What one request asked of the worker.
+            const routesFor = async advanceMs => {
+                const made = worker.routes().length
+                advance(advanceMs)
+                await settle()
+                return worker.routes().slice(made)
+            }
+            const rotator = accountManager.accountRotator
+            const outUntil = () => rotator.sessionRefusedUntil(EMAIL)
+            const markLines = () => logs.filter(args => args[1] === 'ACCOUNT' && String(args[0]).includes('(session_refused)')).length
+
+            // Sign-in, refused retry: the first wait is already doubled — and one refused sign-in does not put the account out yet.
+            await settle()
+            assert.equal(worker.count('/session'), 1)
+            assert.equal(outUntil(), null)
+            assert.equal(await loginsFor(119_000), 0, 'inside the doubled minute: the reload answers instead')
+            // The second sign-in in a row whose session is refused: the account is put out of rotation, once.
+            assert.equal(await loginsFor(1_000), 1, 'then the profile is tried again')
+            assert.notEqual(outUntil(), null, 'put out of rotation')
+            assert.equal(markLines(), 1)
+            // While it is out and its probe closed, nothing recovers its session, however long the request waits — no
+            // sign-in where the doubled wait would have allowed one, no reload either: the request fails at its first call.
+            assert.deepEqual(await routesFor(239_000), ['/egress'], 'no sign-in, no reload')
+            // Five minutes of the mark: the probe opens — the page is reloaded, and by no password a sign-in made, the
+            // profile being dead: the probe fails as it is, and the next one is five minutes on.
+            assert.deepEqual(await routesFor(61_000), ['/egress', '/renew'], 'the probe: one reload, and no password for a dead profile')
+            assert.deepEqual(await routesFor(299_000), ['/egress'], 'the probe made: closed again, five minutes more')
+            assert.deepEqual(await routesFor(1_000), ['/egress', '/renew'], 'the next probe')
+            assert.equal(worker.count('/session'), 2, 'no sign-in while the account is out, probes included')
+            // The mark over by its time — the half-hour since it was set: one sign-in more, refused again, and the
+            // account is out at once, for one sign-in and not for two.
+            assert.equal(await loginsFor(1_200_000), 1, 'tried again once the mark is over')
+            assert.notEqual(outUntil(), null, 'out again at once')
+            assert.equal(markLines(), 2)
+            assert.equal(worker.count('/session'), 3)
+
+            // The profile lives again, and the next probe finds qwen.ai accepting: the account is in rotation at once,
+            // and starts over at one minute and at a first refused sign-in.
+            worker.script.renew = body => sessionOnPage(body, harvested('renewed'))
+            const answers = [unauthorized(), egress(chat('accepted'))]
+            worker.script.egress = () => answers.shift()
+            advance(300_000)
+            assert.equal(await generateChatID(account.token, MODEL, account), 'accepted')
+            assert.equal(outUntil(), null)
+            assert.equal(markLines(), 2)
+            // Refused again from here on, the profile dead again: a first refused sign-in, and no mark.
+            worker.script.egress = () => unauthorized()
+            worker.script.renew = () => refused(404, 'no_profile')
+            assert.equal(await loginsFor(0), 1, 'a first refused sign-in again')
+            assert.equal(outUntil(), null, 'one refused sign-in is no mark')
+            assert.equal(markLines(), 2)
+            assert.equal(worker.count('/session'), 4)
+        } finally {
+            AccountRotator.setSessionClockForTests(null)
         }
-
-        // Sign-in, refused retry: the first wait is already doubled.
-        await fail()
-        await until(() => sessionPersistence.renewals.size === 0)
-        assert.equal(worker.count('/session'), 1)
-        assert.equal(await loginsFor(119_000), 0, 'inside the doubled minute: the reload answers instead')
-        assert.equal(await loginsFor(1_000), 1, 'then the profile is tried again')
-        // Every refused sign-in doubles the wait again.
-        assert.equal(await loginsFor(239_000), 0)
-        assert.equal(await loginsFor(1_000), 1)
-        assert.equal(await loginsFor(479_000), 0)
-        assert.equal(await loginsFor(1_000), 1)
-        // Eight minutes would be sixteen: it stays at the ceiling, fifteen.
-        assert.equal(await loginsFor(899_000), 0)
-        assert.equal(await loginsFor(1_000), 1)
-        assert.equal(await loginsFor(899_000), 0)
-        assert.equal(await loginsFor(1_000), 1)
-        assert.equal(worker.count('/session'), 6)
-
-        // qwen.ai accepts a session again: the account starts over at one minute.
-        const answers = [unauthorized(), egress(chat('accepted'))]
-        worker.script.egress = () => answers.shift()
-        advance(900_000)
-        assert.equal(await generateChatID(account.token, MODEL, account), 'accepted')
-        // Refused again from here on: the account starts over at one minute.
-        worker.script.egress = () => unauthorized()
-        assert.equal(await loginsFor(0), 0)
-        assert.equal(await loginsFor(61_000), 1, 'back to the base interval')
-        assert.equal(worker.count('/session'), 8)
     })
 })
+
 
 test('a sign-in that fails backs off exactly like one whose session is refused', { timeout: 10000 }, async () => {
     await withRecoveryClock(async advance => {

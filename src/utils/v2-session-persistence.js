@@ -46,6 +46,16 @@ const { JwtDecode } = require('./tools')
  * A WAF challenge is not a verdict on the session. It never drops one and
  * never earns a password login: the challenge is the IP's or the request's
  * doing, and a burst of logins is what gets an IP blocked (21.11).
+ *
+ * A session that sign-ins do not mend takes the account out of rotation for a
+ * while (Qwen2API-27f): when the session a password sign-in just got is refused
+ * again, that is counted per account — the second in a row puts the account out
+ * through the account manager, for the rotator's own kind of mark (account-
+ * rotator.js#recordSessionRefused), and no password is spent on the account
+ * until the mark ends (renew) or qwen.ai accepts a session of the account
+ * (markSessionAccepted). The mark has a probe: once every five minutes the
+ * account is taken again, and its page may be reloaded — a refusal qwen.ai
+ * withdrew is found by the next probe, not half an hour later.
  */
 
 const persistence = new DataPersistence()
@@ -68,6 +78,15 @@ const RELOGIN_BACKOFF_CEILING_MS = 15 * 60 * 1000
 // Accounts whose session survived a page reload and was refused again. For
 // those the next recovery is a sign-in — whenever one is allowed.
 const reloginNeeded = new Set()
+// email -> sessions in a row that a password sign-in got and qwen.ai refused at once (escalateToRelogin).
+// At SESSION_REFUSALS_BEFORE_COOLDOWN the account is put out of rotation for a while, and no recovery of
+// its session is made until that ends (Qwen2API-27f, 2026-12-01): on prod one account was refused for
+// thirteen hours, and every request of its turn was a refused chats/new, a sign-in, a second refused
+// chats/new and a 502 — nothing took the account out. The count ends with a session qwen.ai accepted
+// (markSessionAccepted), not with the cooldown: an account that is refused again once its cooldown is
+// over is put out at once, for one sign-in more and not for two.
+const sessionRefusals = new Map()
+const SESSION_REFUSALS_BEFORE_COOLDOWN = 2
 
 // Injectable, like parseClock in upload.js: tests advance the windows without sleeping.
 let clock = () => Date.now()
@@ -225,12 +244,19 @@ async function relogin(email, account) {
  */
 async function renew(email, account, reason, refused) {
     try {
+        // Out of rotation for a session its sign-ins do not mend (Qwen2API-27f). While the mark's probe is closed,
+        // nothing is recovered — neither a reload nor a sign-in. While it is open — the account is taken again once
+        // every five minutes —, the page may be reloaded, and by no password a sign-in made: the probe finds a
+        // session qwen.ai accepts again, or the mark runs out, and the sign-in after it.
+        const cooling = sessionCoolingDown(email)
+        if (cooling === 'closed') return null
+        if (cooling === 'open') noteSessionProbe(email)
         let harvested
         let relogged = false
         // An account waiting for its next sign-in gets it — unless what was
         // refused is a WAF challenge: that is not a verdict on the session,
         // and never earns a password (whatever state the account is in).
-        if (reason !== WAF_CHALLENGE && reloginNeeded.has(email) && reloginAllowed(email)) {
+        if (cooling === null && reason !== WAF_CHALLENGE && reloginNeeded.has(email) && reloginAllowed(email)) {
             harvested = await relogin(email, account)
             relogged = Boolean(harvested)
         } else {
@@ -239,8 +265,9 @@ async function renew(email, account, reason, refused) {
             } catch (error) {
                 // Мёртвый профиль — полный вход с паролем (та же семантика, что в
                 // token-manager.refreshBrowserSession). Not after a WAF challenge:
-                // a page that produced no token is then the challenge itself.
-                if (!error.sessionLost || reason === WAF_CHALLENGE) throw error
+                // a page that produced no token is then the challenge itself. Not on
+                // a probe of a marked account either: by no password (Qwen2API-27f).
+                if (!error.sessionLost || reason === WAF_CHALLENGE || cooling === 'open') throw error
                 harvested = await relogin(email, account)
                 relogged = Boolean(harvested)
             }
@@ -295,6 +322,12 @@ function forgetRecovery(email) {
     reloggedInAt.delete(email)
     reloginFailures.delete(email)
     reloginNeeded.delete(email)
+    // The count of the sign-ins refused after is the account's too (Qwen2API-27f), and so is the cooldown it set:
+    // an account added again does not inherit either.
+    sessionRefusals.delete(email)
+    try {
+        require('./account-registry').manager?.clearAccountSessionRefused?.(email)
+    } catch { /* the rotator drops the records of an account it no longer holds (account-rotator.js#_cleanupRecords) */ }
     store.deleteSession(email)
 }
 
@@ -343,15 +376,54 @@ function escalateToRelogin(email, account, reason) {
     if (refused?.reloggedIn && !refused.reloginRefused) {
         refused.reloginRefused = true
         reloginFailures.set(email, (reloginFailures.get(email) || 0) + 1)
+        // One more sign-in whose session was refused at once (Qwen2API-27f). At the second in a row the
+        // account is put out of rotation, and nothing recovers its session until that ends.
+        const refusals = (sessionRefusals.get(email) || 0) + 1
+        sessionRefusals.set(email, refusals)
+        if (refusals >= SESSION_REFUSALS_BEFORE_COOLDOWN) {
+            // Bookkeeping of the rotation, like the mark of a quota (upstream-error.js#noteDailyLimitNotice): the
+            // manager is asked when it is loaded — this module must not be what pulls account.js in (adoptToken) —,
+            // and a failure of it must not fail the request that found the refusal.
+            try {
+                require('./account-registry').manager?.recordAccountSessionRefused?.(email, refusals)
+            } catch { /* the account stays in rotation, as it was before Qwen2API-27f */ }
+        }
     }
     reloginNeeded.add(email)
     scheduleRenewal(email, account, reason, refused)
+}
+
+/**
+ * Since Qwen2API-27f: the state of an account's mark for a session its sign-ins do not mend, told by the manager
+ * when it is loaded — 'closed' while the mark keeps the account out and nothing recovers its session; 'open' while
+ * the mark's probe lets the page be reloaded, by no password; null without a mark, or without a manager.
+ * @param {string} email
+ * @returns {'closed'|'open'|null}
+ */
+function sessionCoolingDown(email) {
+    const manager = require('./account-registry').manager
+    if (manager?.accountSessionRefusedUntil?.(email) == null) return null
+    return manager.accountSessionProbeOpen(email) ? 'open' : 'closed'
+}
+
+/** The mark's probe was made by a recovery of the session (Qwen2API-27f): the next one is a probe interval on. */
+function noteSessionProbe(email) {
+    try {
+        require('./account-registry').manager?.noteAccountSessionProbe?.(email)
+    } catch { /* bookkeeping of the probe: the account is probed once more, at worst */ }
 }
 
 /** qwen.ai accepted the account's session: a later refusal starts over — a reload, and the base sign-in interval. */
 const markSessionAccepted = email => {
     reloginNeeded.delete(email)
     reloginFailures.delete(email)
+    // Since Qwen2API-27f: a session qwen.ai accepted ends the count of the sign-ins it refused after, and the
+    // cooldown that count set — the account is taken in rotation again at once.
+    if (sessionRefusals.delete(email)) {
+        try {
+            require('./account-registry').manager?.clearAccountSessionRefused?.(email)
+        } catch { /* the cooldown ends by its time then */ }
+    }
 }
 
 function dropSession(email, reason) {
@@ -377,6 +449,9 @@ function invalidateSession(email, account, reason) {
     // record is; it is not dropped, and no renewal is scheduled for it.
     if (accountRemoved(email)) return
     if (reason === WAF_CHALLENGE || recoveryThrottled(email)) return
+    // Since Qwen2API-27f: a session the mark of a refused session keeps is not dropped either — no renewal
+    // would follow it while the mark's probe is closed, and the account would be left with no session at all.
+    if (sessionCoolingDown(email) === 'closed') return
     const drop = dropSession(email, reason)
     // A renewal already in flight publishes a session of its own.
     if (!renewals.has(email)) scheduleRenewal(email, account, reason)
@@ -415,6 +490,13 @@ function resetRecoveryForTests() {
     reloggedInAt.clear()
     reloginFailures.clear()
     reloginNeeded.clear()
+    // The cooldowns the counts set go with them (Qwen2API-27f): a test's account must not still be out of rotation for the test before.
+    for (const email of sessionRefusals.keys()) {
+        try {
+            require('./account-registry').manager?.clearAccountSessionRefused?.(email)
+        } catch { /* the rotator drops the records of an account it no longer holds */ }
+    }
+    sessionRefusals.clear()
 }
 
 module.exports = {
@@ -424,6 +506,7 @@ module.exports = {
     recoverSession,
     escalateToRelogin,
     markSessionAccepted,
+    sessionCoolingDown,
     forgetRecovery,
     syncCookies,
     readSetCookies,
@@ -433,6 +516,7 @@ module.exports = {
     deserializeJar,
     resetRecoveryForTests,
     setRecoveryClockForTests,
+    SESSION_REFUSALS_BEFORE_COOLDOWN,
     // тот же инстанс DataPersistence, что используют publish/invalidate —
     // тестам нужно подменить пути на tmpdir
     persistence

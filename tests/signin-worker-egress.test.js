@@ -10,7 +10,7 @@ const { createServer, shutdownHandler } = require('../signin-worker/server')
 const { createResidents } = require('../signin-worker/lib/resident-pages')
 const {
     pageCall, normalizeEgress, isChallengePage, isHtmlAnswer, readFrontEndVersion, PAGE_HEADERS, ABORT_REASON,
-    STREAM_CHANNEL, STREAM_ABORTS, pageTokenState, pageRefreshToken, answerNote
+    STREAM_CHANNEL, STREAM_ABORTS, pageTokenState, pageRefreshToken, answerNote, refusalMessage, shownMessage
 } = require('../signin-worker/lib/egress-fetch')
 const { pageGlobals } = require('./helpers/fake-xml-http-request')
 
@@ -1980,8 +1980,10 @@ test('Qwen2API-xun: a refresh qwen.ai refuses under a 200, as it refused the wor
     return { answer: { status: response.status, body: await response.json() }, lines }
   })
   assert.equal(answer.status, 200, lines.join('\n'))
-  // Said as it was said on prod — the code of the refusal on the line, under the status it came.
-  assert.ok(lines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms\)$/.test(line)), lines.join('\n'))
+  // Said as it was said on prod — the code of the refusal on the line, under the status it came. The refresh may have
+  // waited for a page's load first, and the line says so then (as the test of the 401 below reads it): the gate of
+  // Qwen2API-27f read this red once in four runs on that suffix.
+  assert.ok(lines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms(?:, after a wait of \d+ ms)?\)$/.test(line)), lines.join('\n'))
   // The refresh was asked for, and the call went out after it, on the token the page had...
   assert.deepEqual(asked.map(call => call.url), [REFRESH, `${CHAT}/api/v2/chats/new`])
   assert.equal(asked[1].init.headers.authorization, 'Bearer page-access-token')
@@ -2061,6 +2063,75 @@ test('Qwen2API-0c6: a refusal qwen.ai puts in the body of a 200 is said by its c
   assert.ok(lines.some(line => /egress \/api\/v2\/chats\/new -> 200 \(1\/16 pages\) — refused, no code$/.test(line)), lines.join('\n'))
 })
 
+test('Qwen2API-27f: a refusal in the body of a 200 that carries a message says it on the worker’s line, after the code — with no address and no credential in it', async t => {
+  const signer = fakeBrowser()
+  const { post, dataDir } = await start(t, { signer })
+  const email = 'refused-message@example.invalid'
+  withProfile(dataDir, email)
+  // The message where qwen.ai's travel: on the answer, on its data, on its error, under either name; an
+  // address and an address of the network in it are not the line's; what is named like a credential is not either.
+  for (const [body, said] of [
+    [{ success: false, code: 'unauthorized', message: 'Login expired for owner@example.invalid (203.0.113.7); sign in again' },
+      ' — code unauthorized (message: Login expired for <address> (<ip>); sign in again)'],
+    [{ success: false, code: 'unauthorized', data: { message: 'Verify your account' } }, ' — code unauthorized (message: Verify your account)'],
+    [{ success: false, code: 'unauthorized', error: { message: 'Token expired' } }, ' — code unauthorized (message: Token expired)'],
+    [{ success: false, code: 'unauthorized', errorMessage: 'Sign in again' }, ' — code unauthorized (message: Sign in again)'],
+    [{ success: false, msg: 'Verify, then retry' }, ' — refused, no code (message: Verify, then retry)'],
+    // A message that is no text, or none: the line as it was.
+    [{ success: false, code: 'unauthorized', message: 42 }, ' — code unauthorized'],
+    [{ success: false, code: 'unauthorized', details: 'private-upstream-refusal-fixture' }, ' — code unauthorized'],
+    // A credential inside a message is not quoted as itself.
+    [{ success: false, code: 'unauthorized', message: 'use token=abc123 then Bearer xyz.def' },
+      ' — code unauthorized (message: use token=<credential> then <credential>)']
+  ]) {
+    signer.script.fetch = () => jsonResponse(body)
+    const { answer, lines } = await logged(async lines => {
+      const response = await egress(post, email)
+      return { answer: { status: response.status, body: await response.json() }, lines }
+    })
+    // The app gets qwen.ai's answer as it was, and classifies it itself.
+    assert.equal(answer.body.status, 200)
+    assert.deepEqual(JSON.parse(answer.body.body), body)
+    const line = lines.find(entry => /egress \/api\/v2\/chats\/new -> 200 \(/.test(entry))
+    assert.ok(line, `${JSON.stringify(body)}:\n${lines.join('\n')}`)
+    assert.ok(line.endsWith(said), `${JSON.stringify(body)}:\n${line}`)
+    assert.equal(line.includes('owner@'), false)
+    assert.equal(line.includes('203.0.113.7'), false)
+    assert.equal(line.includes('abc123'), false)
+    assert.equal(line.includes('private-upstream-refusal-fixture'), false)
+  }
+})
+
+test('Qwen2API-27f: the message of a refusal is one line, short, and said of a 2xx refusal only — the body of any other answer is quoted as it was', () => {
+  const note = body => answerNote({ status: 200, headers: {}, body })
+  // Read where the app reads the refusal from: on the answer, on its data, on its error, on its result; the first with text.
+  assert.equal(note('{"success":false,"code":"unauthorized","message":"a","data":{"message":"b"}}'), ' — code unauthorized (message: a)')
+  assert.equal(note('{"success":false,"code":"unauthorized","data":{"message":"b"},"error":{"message":"c"}}'), ' — code unauthorized (message: b)')
+  assert.equal(note('{"success":false,"code":"unauthorized","result":{"MSG":"c"}}'), ' — code unauthorized (message: c)')
+  // A field named like one that is not a message is not read.
+  assert.equal(note('{"success":false,"code":"unauthorized","details":"private","description":"private","detail":"private"}'), ' — code unauthorized')
+  assert.equal(refusalMessage({ success: false, code: 'unauthorized', details: 'private' }), '')
+  assert.equal(refusalMessage(null), '')
+  assert.equal(refusalMessage('text'), '')
+  // An accepted answer with a message says nothing of it; a message is a refusal's.
+  assert.equal(answerNote({ status: 200, headers: {}, body: '{"success":true,"message":"all good"}' }), '')
+  // Of an answer that is no 2xx the start of the body is quoted, message included: it is not said twice.
+  const failed = answerNote({ status: 401, headers: {}, body: '{"success":false,"code":"unauthorized","message":"x"}' })
+  assert.equal(failed, ' — code unauthorized; headers: none; body: {"success":false,"code":"unauthorized","message":"x"}')
+  // One line, whatever the message had in it; short.
+  assert.equal(note(JSON.stringify({ success: false, message: 'one\u2028two\nthree\u202e' })), ' — refused, no code (message: one two three)')
+  assert.equal(note(JSON.stringify({ success: false, message: 'x'.repeat(1000) })), ` — refused, no code (message: ${'x'.repeat(200)})`)
+  assert.equal(note(JSON.stringify({ success: false, message: '  padded  ' })), ' — refused, no code (message: padded)')
+  assert.equal(shownMessage({ message: 'a@b.co from 10.0.0.1' }), '<address> from <ip>')
+  // A link — whole, whatever its path carries —; an address of the network of either kind; a number as long as a phone
+  // number's or an account number's: not the line's. A date and a time stay (Qwen2API-27f, after the reading review).
+  assert.equal(shownMessage({ message: 'Verify at https://chat.qwen.ai/verify?ticket=abc123 before 2026-12-01' }), 'Verify at <url> before 2026-12-01')
+  assert.equal(shownMessage({ message: 'from 2001:db8::1 or [2607:f8b0:4004:800::200e] at 12:30:45' }), 'from <ip> or [<ip>] at 12:30:45')
+  assert.equal(shownMessage({ message: 'call +7 900 123 45 67 or 88005553535; order 123456' }), 'call <number> or <number>; order 123456')
+  // What no pattern knows stays: a name, a number without a plus.
+  assert.equal(shownMessage({ message: 'call 900-123-4567, ask for Alex' }), 'call 900-123-4567, ask for Alex')
+})
+
 test('Qwen2API-0c6: an answer that is no 2xx is said by its headers and the start of its body — and by nothing that could hold a credential', async t => {
   const signer = fakeBrowser()
   const { post, dataDir } = await start(t, { signer })
@@ -2125,7 +2196,9 @@ test('Qwen2API-0c6: answerNote quotes a refusal and a failure, and nothing else'
     ' — code FAIL_SYS_USER_VALIDATE')
   // A refusal that names no code is said to be one: it is no accepted call. One too long to be a refusal is not looked into.
   assert.equal(answerNote({ status: 200, headers: {}, body: '{"success":false}' }), ' — refused, no code')
-  assert.equal(answerNote({ status: 200, headers: {}, body: '{"success":false,"message":"Something went wrong."}' }), ' — refused, no code')
+  // Since Qwen2API-27f: a refusal that carries a message says it too, in a bracket of its own after the code.
+  assert.equal(answerNote({ status: 200, headers: {}, body: '{"success":false,"message":"Something went wrong."}' }),
+    ' — refused, no code (message: Something went wrong.)')
   assert.equal(answerNote({ status: 200, headers: {}, body: `{"success":false,"code":"x","pad":"${'x'.repeat(256 * 1024)}"}` }), '')
   // What travels with a refusal is not quoted on a 2xx.
   assert.equal(answerNote({ status: 200, headers: { 'set-cookie': 'a=b' }, body: '{"success":false,"code":"quota","data":{"details":"private"}}' }), ' — code quota')

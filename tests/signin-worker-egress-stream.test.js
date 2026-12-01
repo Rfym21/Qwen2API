@@ -1374,20 +1374,21 @@ test('Qwen2API-qic: a refusal that names no code is said to be one — on the li
   const { relay, dataDir } = await start(t, { signer })
   const email = 'refused-unsaid@example.invalid'
   withProfile(dataDir, email)
-  const said = []
-  for (const body of [{ success: false }, { success: false, message: 'Something went wrong.' }]) {
+  // Since Qwen2API-27f: what qwen.ai said with the refusal, where the body carries a message, is on the line after
+  // the words of the refusal; the event carries the code, as it did.
+  for (const [body, note] of [
+    [{ success: false }, ' — refused, no code'],
+    [{ success: false, message: 'Something went wrong.' }, ' — refused, no code (message: Something went wrong.)']
+  ]) {
     const upstream = jsonFeedable()
     signer.script.fetch = upstream.fetch
     const { events, lines } = await streamed(relay, email, upstream, async () => {
       upstream.push(JSON.stringify(body))
       upstream.finish()
     })
-    said.push(...lines)
     assert.deepEqual(events.at(-1), { type: 'end', cookies: [], refusal: 'no_code' })
-    assert.deepEqual(streamSaid(lines), [HEADED, `${ENDED} — refused, no code`])
+    assert.deepEqual(streamSaid(lines), [HEADED, `${ENDED}${note}`])
   }
-  // What qwen.ai said with it is for the app, which has the body; not the log.
-  assert.equal(said.join('\n').includes('Something went wrong.'), false)
 })
 
 test('Qwen2API-qic: a text/event-stream answer is not read for a refusal, whatever its text says', { timeout: 10000 }, async t => {
@@ -2035,8 +2036,8 @@ test('Qwen2API-qic: streamRefusal says of a stream’s start what answerNote say
   const json = { status: 200, headers: { 'content-type': 'application/json' } }
   const read = (body, head = json) => streamRefusal(head, [Buffer.from(body)])
   // A refusal in the body of a 2xx: its code, wherever the app reads it from — and the line in the
-  // whole answer's own words.
-  for (const [body, code] of [
+  // whole answer's own words; since Qwen2API-27f, qwen.ai's message after them where the body has one.
+  for (const [body, code, message = ''] of [
     ['{"success":false,"code":"unauthorized"}', 'unauthorized'],
     ['{"success":false,"data":{"code":"unauthorized"}}', 'unauthorized'],
     ['{"success":false,"error":{"code":"invalid token"}}', 'invalid token'],
@@ -2044,12 +2045,13 @@ test('Qwen2API-qic: streamRefusal says of a stream’s start what answerNote say
     ['{"ret":["FAIL_SYS_USER_VALIDATE","RGV587_ERROR::SM::x"]}', 'FAIL_SYS_USER_VALIDATE | RGV587_ERROR::SM::x'],
     ['{"error":{"code":"FAIL_SYS_USER_VALIDATE","details":"Unable to process your request"}}', 'FAIL_SYS_USER_VALIDATE'],
     ['{"success":false}', 'no_code'],
-    ['{"success":false,"message":"Something went wrong."}', 'no_code'],
+    ['{"success":false,"message":"Something went wrong."}', 'no_code', ' (message: Something went wrong.)'],
+    ['{"success":false,"code":"unauthorized","msg":"Sign in again"}', 'unauthorized', ' (message: Sign in again)'],
     // The code as a log line may show it: one line of at most 80 characters, as a whole answer's is.
     [`{"success":false,"code":"${'y'.repeat(100)}"}`, 'y'.repeat(80)]
   ]) {
     const found = read(body)
-    assert.deepEqual(found, { code, note: ` — ${code === 'no_code' ? 'refused, no code' : `code ${code}`}` }, body)
+    assert.deepEqual(found, { code, note: ` — ${code === 'no_code' ? 'refused, no code' : `code ${code}`}${message}` }, body)
     assert.equal(found.note, answerNote({ status: 200, headers: json.headers, body }), body)
   }
   // A code that looks like a credential is shown as little of itself as a whole answer's is — on

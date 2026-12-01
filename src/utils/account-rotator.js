@@ -6,6 +6,13 @@ const { logger } = require('./logger')
  */
 // The key of a quota mark that covers the whole account: what a mark without a model is (Qwen2API-0mj).
 const ALL_MODELS = '*'
+// The reason of an account's mark for a session that sign-ins do not mend (Qwen2API-27f).
+const SESSION_REFUSED = 'session_refused'
+// How often, at the least, a marked account is taken again while its mark lasts (Qwen2API-27f): the mark's probe.
+const SESSION_PROBE_EVERY_MS = 5 * 60 * 1000
+// The clock of that mark, like parseClock in upload.js and setRecoveryClockForTests in v2-session-persistence.js:
+// tests move it instead of sleeping through minutes. The rest of the rotator reads Date.now() as it always did.
+let sessionClock = () => Date.now()
 
 // A model name as the second-level key of a quota mark: trimmed and lower case, so that the mark a
 // controller writes and the one a selection reads are the same entry whatever case the client used.
@@ -35,6 +42,23 @@ class AccountRotator {
     // 命中别的东西），一天的流放会白白扔掉一个好账户；1 小时足以掐断热循环，
     // 又能自己愈合。
     this.quotaCooldownPeriod = 60 * 60 * 1000
+    // A session qwen.ai refuses whatever a password sign-in gets it -> when the account is taken in rotation
+    // again (see recordSessionRefused). Since Qwen2API-27f (2026-12-01): one mark for the whole account, and
+    // a probe of it: -> when the account is taken once more while the mark lasts.
+    this.sessionCooldownUntil = new Map()
+    this.sessionProbeAt = new Map()
+    // How long an account stays out for a session its sign-ins do not mend. Long enough that a request does
+    // not find it at once — on prod one account was a failed chats/new and a sign-in for every request of its
+    // turn for thirteen hours —, short enough that what was mended by hand (a proxy, a verification qwen
+    // asked for) is found by the request after it, within the half-hour.
+    this.sessionCooldownPeriod = 30 * 60 * 1000
+    // How often a marked account is tried again meanwhile. A refusal qwen.ai withdraws in a while — a
+    // platform's, an address's: with every account refused, all of them would be out for the half-hour with
+    // nothing to find qwen.ai well again (a reading review of 01.12.2026) — is found by the next probe and
+    // not half an hour later; a dead account costs one request every five minutes, which the request's whole
+    // retry answers from another account, and no password: a probe's recovery reloads the page and signs
+    // in by no password (v2-session-persistence.js#renew).
+    this.sessionProbeEveryMs = SESSION_PROBE_EVERY_MS
   }
 
   /**
@@ -80,6 +104,9 @@ class AccountRotator {
     // 从可用账户中选择最少使用的
     const selectedAccount = this._selectLeastUsedAccount(availableAccounts)
     this._recordUsage(selectedAccount.email)
+    // A marked account taken again is a probe of it (Qwen2API-27f): the next one is a probe interval on, whatever
+    // this one finds — one request a time asks, not every request of the interval's start.
+    if (this.sessionCooldownUntil.has(selectedAccount.email)) this.sessionProbeAt.set(selectedAccount.email, sessionClock() + this.sessionProbeEveryMs)
 
     return selectedAccount
   }
@@ -198,6 +225,88 @@ class AccountRotator {
   }
 
   /**
+   * Put an account out of rotation because qwen.ai refuses its session whatever a sign-in gets it
+   * (Qwen2API-27f, 2026-12-01): its chats/new was refused again right after a password sign-in, and
+   * not for the first time in a row. Until the mark ends the account is taken by no request but the
+   * mark's probe — once every sessionProbeEveryMs (getNextAccount, _isAccountAvailable) —, and no
+   * recovery of its session spends a password meanwhile (v2-session-persistence.js#renew): on prod
+   * such an account was, for every request of its turn, a refused chats/new, a sign-in, a second
+   * refused chats/new and a 502. The mark ends by its time, and before it when qwen.ai accepts a
+   * session of the account (clearSessionRefused); the count of refusals that set it is the session
+   * recovery's, not the rotator's.
+   * @param {string} email - 邮箱地址
+   * @param {number} refusals - How many sign-ins in a row were refused their session: said on the line
+   * @returns {number|null} when the mark ends, in ms; null without an account
+   */
+  recordSessionRefused(email, refusals) {
+    if (!email) return null
+    const ms = this.sessionCooldownPeriod
+    const now = sessionClock()
+    const until = now + ms
+    this.sessionCooldownUntil.set(email, until)
+    this.sessionProbeAt.set(email, now + this.sessionProbeEveryMs)
+    this.lastErrorAt.set(email, now)
+    this.lastErrorCode.set(email, SESSION_REFUSED)
+    logger.warn(
+      `账户 ${email} 会话连续 ${refusals} 次在完整登录后被拒 (${SESSION_REFUSED})，暂停轮询 ${Math.round(ms / 60000)} 分钟，` +
+      `至 ${new Date(until).toISOString().slice(11, 16)} UTC`,
+      'ACCOUNT'
+    )
+    return until
+  }
+
+  /**
+   * The mark of a refused session while it is in force: when it ends, in ms — null when the account has
+   * none. A mark whose time is up is dropped here, as a quota mark is in _quotaMarksInForce.
+   * @param {string} email - 邮箱地址
+   * @returns {number|null}
+   */
+  sessionRefusedUntil(email) {
+    const until = this.sessionCooldownUntil.get(email)
+    if (until === undefined) return null
+    if (sessionClock() >= until) {
+      this.sessionCooldownUntil.delete(email)
+      this.sessionProbeAt.delete(email)
+      return null
+    }
+    return until
+  }
+
+  /**
+   * Whether the mark's probe is open: a marked account is taken again, and its session recovered — by a
+   * reload, never by a sign-in —, once every sessionProbeEveryMs of the mark. The probe is armed as the
+   * account is taken (getNextAccount) and as its session is recovered (noteSessionProbe). Of an account
+   * without a mark: false.
+   * @param {string} email - 邮箱地址
+   * @returns {boolean}
+   */
+  sessionProbeOpen(email) {
+    if (!this.sessionCooldownUntil.has(email)) return false
+    const at = this.sessionProbeAt.get(email)
+    return at === undefined || sessionClock() >= at
+  }
+
+  /** The mark's probe was made: the next one is a probe interval on (Qwen2API-27f). */
+  noteSessionProbe(email) {
+    if (!this.sessionCooldownUntil.has(email)) return
+    this.sessionProbeAt.set(email, sessionClock() + this.sessionProbeEveryMs)
+  }
+
+  /**
+   * qwen.ai accepted a session of the account: its mark of a refused session ends, before its time
+   * (Qwen2API-27f) — and with it what the mark said of the account's last error, lest /accountStats
+   * show the account `warn` for a refusal that is over.
+   */
+  clearSessionRefused(email) {
+    this.sessionCooldownUntil.delete(email)
+    this.sessionProbeAt.delete(email)
+    if (this.lastErrorCode.get(email) === SESSION_REFUSED) {
+      this.lastErrorAt.delete(email)
+      this.lastErrorCode.delete(email)
+    }
+  }
+
+  /**
    * The quota marks of an account that are in force now, as a Map model -> timestamp; null when it
    * has none. A mark whose time is up is dropped here — the only place a mark ends (see resetFailures).
    * @param {string} email - 邮箱地址
@@ -224,7 +333,9 @@ class AccountRotator {
    *
    * 也**不**清理 quotaCooldownUntil：account.js:516 在每次令牌刷新成功后对所有账户
    * 调用本方法，而刷新是定时器驱动的。若在这里解禁，额度流放只能活到下一个 tick，
-   * 烧账户的循环会自己回来。额度只由时间解除（_isAccountAvailable）。
+   * 烧账户的循环会自己回来。额度只由时间解除（_isAccountAvailable）。The mark of a session sign-ins do not
+   * mend (sessionCooldownUntil) is not cleared here either, for the same reason: it ends by its time, or by
+   * qwen.ai accepting a session of the account (clearSessionRefused, Qwen2API-27f).
    * @param {string} email - 邮箱地址
    */
   resetFailures(email) {
@@ -261,7 +372,9 @@ class AccountRotator {
         quotaCooldownEndsAt: quotaEnds.length > 0 ? Math.max(...quotaEnds) : null,
         quotaCooldowns: quotaMarks
           ? [...quotaMarks].map(([model, until]) => ({ model, cooldownEndsAt: until }))
-          : []
+          : [],
+        // Since Qwen2API-27f: when the mark of a refused session ends, null without one (sessionRefusedUntil).
+        sessionCooldownEndsAt: this.sessionRefusedUntil(email)
       }
     })
 
@@ -302,6 +415,14 @@ class AccountRotator {
       return false
     }
 
+    // A session qwen.ai refuses whatever a sign-in did keeps the whole account out (Qwen2API-27f): a request on
+    // it was a refused chats/new and a password sign-in, every time. But for the mark's probe — the account is
+    // taken again once every sessionProbeEveryMs, to find qwen.ai well again (sessionProbeOpen). The careful
+    // view counts it out for the whole mark.
+    if (this.sessionRefusedUntil(account.email) !== null && (anyMark || !this.sessionProbeOpen(account.email))) {
+      return false
+    }
+
     // 额度流放优先于一切：这个账户对上游来说今天已经没有配额，再选它就是白烧一轮。
     const quotaMarks = this._quotaMarksInForce(account.email)
     const wanted = quotaModelKey(model)
@@ -329,7 +450,9 @@ class AccountRotator {
    * Since Qwen2API-0mj (2026-11-30): every account with a valid token is kept out for `model` by a quota
    * mark — for how long, at the least: the ms until the soonest of those marks ends. Null when some account
    * with a valid token is not kept out by a quota mark (whatever else may keep it out), and when there is no
-   * such account at all: then a request that got no account did not get it for the quota's sake.
+   * such account at all: then a request that got no account did not get it for the quota's sake. An account out
+   * for a session its sign-ins do not mend (Qwen2API-27f) is not the quota's doing, and is not asked of here:
+   * with every other account out of the model, the request module still says so with the quota's wait.
    * @param {string|null} [model] - As getNextAccount takes it
    * @returns {number|null}
    */
@@ -338,6 +461,7 @@ class AccountRotator {
     let soonest = null
     for (const account of this.accounts) {
       if (!this.isTokenValid(account.token)) continue
+      if (this.sessionRefusedUntil(account.email) !== null) continue
       const marks = this._quotaMarksInForce(account.email)
       if (!marks) return null
       const until = marks.has(ALL_MODELS) ? marks.get(ALL_MODELS) : (wanted !== ALL_MODELS ? marks.get(wanted) : undefined)
@@ -389,7 +513,9 @@ class AccountRotator {
       this.lastErrorAt,
       this.lastErrorCode,
       this.cooldownStartedAt,
-      this.quotaCooldownUntil
+      this.quotaCooldownUntil,
+      this.sessionCooldownUntil,
+      this.sessionProbeAt
     ]
     for (const map of maps) {
       for (const email of map.keys()) {
@@ -411,10 +537,17 @@ class AccountRotator {
     this.lastErrorCode.clear()
     this.cooldownStartedAt.clear()
     this.quotaCooldownUntil.clear()
+    this.sessionCooldownUntil.clear()
+    this.sessionProbeAt.clear()
   }
 }
 
 // The key of a whole-account quota mark, for whoever reads `quotaCooldowns` (Qwen2API-0mj).
 AccountRotator.ALL_MODELS = ALL_MODELS
+// What the mark of a session sign-ins do not mend is called — on the line, in lastErrorCode, and in what
+// /accountStats says of an account that is `cooldown` (Qwen2API-27f).
+AccountRotator.SESSION_REFUSED = SESSION_REFUSED
+// The clock of that mark for tests: moved instead of slept through (Qwen2API-27f); null puts the wall clock back.
+AccountRotator.setSessionClockForTests = fn => { sessionClock = typeof fn === 'function' ? fn : () => Date.now() }
 
 module.exports = AccountRotator

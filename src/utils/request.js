@@ -751,9 +751,28 @@ const sendChatRequest = async (body, options = {}) => {
             (error.code === 'upstream_session_unauthorized' || isWafChallengeError(error))) {
             sessionPersistence.invalidateSession(currentAccount.email, currentAccount, error.code)
         }
+        // Since Qwen2API-27f (2026-12-01): the account whose session refused the request's chats/new is kept by the
+        // error, for the request's whole retry — which asks another account, and not this one again
+        // (utils/whole-answer-retry.js#run; refusedSessionAccount below).
+        if (error instanceof ChatCreationError && error.code === 'upstream_session_unauthorized') {
+            refusedSessionAccounts.set(error, currentAccount.email)
+        }
         throw error
     }
 }
+
+// Since Qwen2API-27f: the account whose session refused a request's chats/new, by the error that refusal left.
+// Kept here and not on the error: a ChatCreationError is a seam through which nothing of the app's leaves
+// (upstream-error.js), and the account's address is the app's.
+const refusedSessionAccounts = new WeakMap()
+
+/**
+ * The account whose session refused the chats/new that left `error` — or null for any other error, and for
+ * one that did not leave through sendChatRequest (Qwen2API-27f).
+ * @param {*} error
+ * @returns {string|null}
+ */
+const refusedSessionAccount = error => (error && typeof error === 'object' ? refusedSessionAccounts.get(error) || null : null)
 
 const postChatRequest = async (body, options, currentAccount, currentToken, breakerContext) => {
     const chatBaseUrl = getChatBaseUrl()
@@ -1091,6 +1110,7 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
 module.exports = {
     sendChatRequest,
     generateChatID,
+    refusedSessionAccount,
     buildAgentContextLivePrompt,
     compactAgentContextFallback,
     externalizeOversizedAgentContext,

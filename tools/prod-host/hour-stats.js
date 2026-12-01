@@ -149,6 +149,16 @@ const limitWholeOk = retryI.filter(x => /整体重试成功 \(原因: daily_limi
 console.log('daily limit: noticed ' + noticed.length + ' | every account out for the model: ' + allOut.length + ' | marked: a model ' + markedModel.length + ', an account ' + markedAccount.length +
   ' | asked again: in the Anthropic stream ' + limitStream.length + ' (delivered ' + limitStreamOk.length + '), in an agent\'s turn ' + limitAgent.length + ', the request\'s whole retry: begun ' + limitWhole.length + ' (a switch each), delivered ' + limitWholeOk.length + ')');
 console.log('  noticed at: ' + times(noticed) + ' | every account out at: ' + times(allOut) + ' | a model marked at: ' + times(markedModel) + ' | an account marked at: ' + times(markedAccount));
+// Since Qwen2API-27f (2026-12-01): a session qwen.ai refuses whatever sign-ins get. The lines are the counter's
+// (tools/egress-log-watch.js): the rotator's mark — app.sessionRefused.cooldowns, once per account put out of rotation
+// for half an hour after two sign-ins in a row whose session was refused —; and the request's whole retry made for
+// the refusal — app.wholeAnswerRetry.session_refused, one begun line for every switch to another account —, with the
+// delivered line that says how many there were (app.sessionRefusedRetry.*). Anchored as the daily limit's are.
+const refusedSessionMarked = A.filter(x => /账户 \S+ 会话连续 \d+ 次在完整登录后被拒 \(session_refused\)，暂停轮询 \d+ 分钟，至 \d\d:\d\d UTC$/.test(x.l));
+const refusedSessionWhole = retryW.filter(x => /整体重试 \(原因: session_refused\)$/.test(x.l));
+const refusedSessionWholeOk = retryI.filter(x => /整体重试成功 \(原因: session_refused(?:, \d+ switch(?:es?)?)?\)$/.test(x.l));
+console.log('refused session: accounts put out of rotation ' + refusedSessionMarked.length + ' | asked again on another account: begun ' + refusedSessionWhole.length + ' (a switch each), delivered ' + refusedSessionWholeOk.length + ')');
+console.log('  put out at: ' + times(refusedSessionMarked));
 const errs = A.filter(x => /\[ERROR\]/.test(x.l));
 const warns = A.filter(x => /\[WARN\]/.test(x.l));
 console.log('ERROR lines: ' + errs.length + ' | WARN lines: ' + warns.length);

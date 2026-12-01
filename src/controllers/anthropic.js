@@ -2913,8 +2913,10 @@ const handleAnthropicMessages = async (req, res) => {
     // same options again (Qwen2API-jk9).
     // The request's pictures were uploaded from this account's page: its chat is made on
     // it too (Qwen2API-fjk). A request that uploaded nothing names no account here.
+    // Since Qwen2API-27f the send takes the accounts whose session refused this request's chats/new so far, when
+    // the whole retry switches from one of them: the request module passes them over (excludeEmails).
     let second = false;
-    const send = () => {
+    const send = (refusedSessions = []) => {
       // The second request is the whole retry. The attempt before it died with nothing answered, and
       // the warning it set for a context it had to cut is not the warning of whatever is answered next,
       // delivered or not. Taken back before the request is made, while the answer is still free: every
@@ -2926,6 +2928,7 @@ const handleAnthropicMessages = async (req, res) => {
       second = true;
       return sendChatRequest(body, {
         ...upstreamOptions,
+        ...(refusedSessions.length ? { excludeEmails: [...refusedSessions] } : {}),
         ...(built.uploadAccount ? { currentAccount: built.uploadAccount } : {})
       });
     };

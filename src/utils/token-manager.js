@@ -224,6 +224,10 @@ class TokenManager {
                 harvested = await signinWorker.renewSession(account.email, account)
             } catch (error) {
                 if (!error.sessionLost) throw error
+                // Since Qwen2API-27f: an account out of rotation for a session its sign-ins do not mend is not
+                // signed in by a refresh — the password is spent on it no more. The timer's cycle passes such an
+                // account by (account.js#_refreshDueTokens); a refresh asked for by hand ends as this failure.
+                if (sessionPersistence.sessionCoolingDown(account.email) !== null) throw error
                 harvested = await signinWorker.acquireSession(account.email, account.password, account)
             }
             const decoded = this.validateToken(harvested.token)
