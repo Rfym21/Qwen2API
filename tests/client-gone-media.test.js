@@ -832,7 +832,9 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
   // The first attempt of a request without a stream dies before a byte reached the client, and
   // the request is made once more, whole (src/utils/whole-answer-retry.js). What sendChatRequest
   // answers is the test's here, call by call — so the client can leave between them, and inside
-  // one — as the text paths of tests/client-gone.test.js answer it for their handlers.
+  // one — as the text paths of tests/client-gone.test.js answer it for their handlers. Since
+  // Qwen2API-056 (2026-12-01) a first attempt whose retry the client's leaving took writes one
+  // line of its own (整体重试不需要); the client is still told nothing.
   const frame = payload => `data: ${JSON.stringify(payload)}\n\n`
   const answer = content => frame({ choices: [{ delta: { phase: 'answer', content }, finish_reason: null }] })
   const finished = () => [
@@ -927,6 +929,10 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
   const DELIVERED = reason => [...BEGAN(reason), `info REQUEST 非流式整体重试成功 (原因: ${reason})`]
   // The same of a stream asked for once more while nothing of it had reached its client (Qwen2API-6qx).
   const BEGAN_STREAM = reason => [`warn REQUEST 流式整体重试 (原因: ${reason})`]
+  // Since Qwen2API-056 (2026-12-01): the one line a retryable first attempt leaves when the client's
+  // leaving has taken its retry — the client is still told nothing (Qwen2API-jk9); what changed is
+  // that the journal no longer reads as a refusal delivered to nobody.
+  const NOT_MADE = word => [`warn REQUEST ${word}整体重试不需要 (原因: client_left)`]
 
   for (const surface of SURFACES) {
     it(`${surface.name}: the client leaves while the retried answer is being read — that answer is closed at once; no error line, nothing answered, and no third request`, HELD, async context => {
@@ -976,12 +982,16 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
       assert.deepEqual(lines(), [], 'a retry that never began is not spoken of')
     })
 
-    for (const [kind, died] of [
-      ['upstream_broke', () => DIED()],
-      ['upstream_5xx', () => ({ status: false, response: null, failure: { rateLimited: false, overloaded: false, status: 502, retryAfter: null }, upstreamStatus: 502 })],
-      ['chats_new_timeout', () => { throw timedOut() }]
+    // What the journal says of each kind's death with the client already gone (Qwen2API-056): the
+    // judge's line on the roads the retry judges (a qwen.ai refusal, a chats/new that did not come
+    // back) — and nothing on a broken read, which the reader swallows for a client that is gone,
+    // as it always has (Qwen2API-mxs).
+    for (const [kind, died, said] of [
+      ['upstream_broke', () => DIED(), []],
+      ['upstream_5xx', () => ({ status: false, response: null, failure: { rateLimited: false, overloaded: false, status: 502, retryAfter: null }, upstreamStatus: 502 }), NOT_MADE('非流式')],
+      ['chats_new_timeout', () => { throw timedOut() }, NOT_MADE('非流式')]
     ]) {
-      it(`${surface.name}: a client gone by the time its first attempt died of ${kind} is not answered, and nothing is logged or said of it`, SOON, async context => {
+      it(`${surface.name}: a client gone by the time its first attempt died of ${kind} is not answered — what is said of it is the journal's, not the client's`, SOON, async context => {
         const logs = recordedErrors(context)
         const lines = retryLines(context)
         const req = liveRequest()
@@ -997,13 +1007,13 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
         assert.equal(asked.length, 1)
         assert.deepEqual(pauses, [], 'no pause is sat out for a client that is gone')
         nothingAnswered(res, logs)
-        assert.deepEqual(lines(), [])
+        assert.deepEqual(lines(), said, 'what the journal says of a retry that is not made (Qwen2API-056)')
       })
     }
 
     // Since Qwen2API-6qx (2026-11-29): a request with a stream is made once more while nothing of it has
     // reached the client. A client that leaves takes that retry with it as well.
-    it(`${surface.name}: with a stream, a client gone by the time its first attempt died is not answered, and nothing is logged or said of it`, SOON, async context => {
+    it(`${surface.name}: with a stream, a client gone by the time its first attempt died is not answered — the only thing said of it is the line of the retry that is not made`, SOON, async context => {
       const logs = recordedErrors(context)
       const lines = retryLines(context)
       const req = liveRequest()
@@ -1019,7 +1029,7 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
       assert.equal(asked.length, 1)
       assert.deepEqual(pauses, [], 'no pause is sat out for a client that is gone')
       nothingAnswered(res, logs)
-      assert.deepEqual(lines(), [])
+      assert.deepEqual(lines(), NOT_MADE('流式'), 'the judge\'s line of the retry that is not made (Qwen2API-056)')
     })
 
     it(`${surface.name}: with a stream, the client leaves in the pause after a chats/new that timed out — the request is not asked again, and nothing is said of a retry`, SOON, async context => {

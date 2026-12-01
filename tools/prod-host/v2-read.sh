@@ -63,21 +63,33 @@ case "$MODE" in
   retry) # [since ISO]
     # The logs of both containers, masked, read once — since the time where one is given. Nothing is counted that
     # the application or the worker does not write; the patterns are the counter's (tools/egress-log-watch.js).
+    # Since Qwen2API-056 (2026-12-01): a docker logs that refuses is said so, and ends the mode with 3 — its error
+    # used to hide in the «app lines 1» of the first line, with the counts at zero and the code 0 —; the lines of
+    # the retries are under a ceiling, V2_READ_RETRY_LINES (200 by default), so a window full of them does not
+    # flood the reading.
     SINCE=${2:-}
+    CEIL=${V2_READ_RETRY_LINES:-200}
     if [ -n "$SINCE" ]; then
-      A=$(docker logs --since "$SINCE" "$Q" 2>&1 | mask); V=$(docker logs --since "$SINCE" "$W" 2>&1 | mask)
+      A=$(set -o pipefail; docker logs --since "$SINCE" "$Q" 2>&1 | mask); RA=$?
+      V=$(set -o pipefail; docker logs --since "$SINCE" "$W" 2>&1 | mask); RV=$?
     else
-      A=$(docker logs "$Q" 2>&1 | mask); V=$(docker logs "$W" 2>&1 | mask)
+      A=$(set -o pipefail; docker logs "$Q" 2>&1 | mask); RA=$?
+      V=$(set -o pipefail; docker logs "$W" 2>&1 | mask); RV=$?
     fi
     c() { printf '%s\n' "$1" | grep -a -c -E "$2"; }
     echo "$( [ -n "$SINCE" ] && echo "since $SINCE" || echo "since the start of the logs"), read at $(now)"
+    if [ "$RA" -ne 0 ] || [ "$RV" -ne 0 ]; then
+      echo "DOCKER LOGS REFUSED (app rc $RA, worker rc $RV) — the counts and the lines below are not to be trusted"
+    fi
     echo "app lines $(printf '%s\n' "$A" | wc -l) | first: $(printf '%s\n' "$A" | head -n 1 | cut -c1-60) | last: $(printf '%s\n' "$A" | tail -n 1 | cut -c1-60)"
     echo "--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)"
     echo "stream begun $(c "$A" ' 流式整体重试 \(') | stream delivered $(c "$A" ' 流式整体重试成功') | no-stream begun $(c "$A" ' 非流式整体重试 \(') | no-stream delivered $(c "$A" ' 非流式整体重试成功')"
     # The lines themselves: the words before 整体重试 — 流式整体重试, 非流式整体重试 — are one word each, with no
     # space; the volatile sample looked for a space there, and printed nothing. `cut -c` counts bytes: a line cut
-    # inside a character loses that character.
-    printf '%s\n' "$A" | grep -a -E '整体重试' | cut -c1-170
+    # inside a character loses that character. Of them, the first CEIL — said, when there are more.
+    RC=$(c "$A" '整体重试')
+    printf '%s\n' "$A" | grep -a -E '整体重试' | cut -c1-170 | head -n "$CEIL"
+    [ "$RC" -gt "$CEIL" ] && echo "(the ceiling: $RC retry lines matched, the first $CEIL printed — V2_READ_RETRY_LINES raises it)"
     # The daily limit (Qwen2API-0mj): the recognition of the notice, the rotator's two marks, every account out for
     # the model, and the three ways the request is asked again — inside the Anthropic stream, inside an agent's
     # turn, and as the request's whole retry; of that one every switch writes a begun line, since Qwen2API-jy9, and
@@ -90,6 +102,7 @@ case "$MODE" in
     echo "worker: egress calls $(c "$V" 'request POST /egress ->') | egress 504 $(c "$V" 'request POST /egress -> 504') | chatsNew 502 $(c "$V" '/api/v2/chats/new -> 502') | stream heads 200 $(c "$V" 'egress-stream [^ ]* -> 200') | heads 5xx $(c "$V" 'egress-stream [^ ]* -> 5') | heads 503 $(c "$V" 'egress-stream [^ ]* -> 503') | ended $(c "$V" 'egress-stream .* end \(') | cancelled $(c "$V" 'egress-stream .* cancelled \(') | renew 500 $(c "$V" 'request POST /renew -> 500') | token-refresh failed $(c "$V" 'token-refresh failed')"
     echo "--- error lines of the app (masked, last 20)"
     printf '%s\n' "$A" | grep -a -E 'ERROR\]' | cut -c1-230 | tail -n 20
+    if [ "$RA" -ne 0 ] || [ "$RV" -ne 0 ]; then exit 3; fi
     ;;
   *) echo "unknown mode $MODE — count | window <since ISO> [n worker] [n app] | retry [since ISO]"; exit 2 ;;
 esac

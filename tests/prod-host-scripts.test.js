@@ -312,6 +312,13 @@ test('v2-read.sh retry reads the logs of both containers — since the time wher
     const lines = read('tools/prod-host/v2-read.sh').split('\n')
     const anchor = 'set -u'
     assert.equal(lines.filter(line => line === anchor).length, 1, `one line «${anchor}» in v2-read.sh`)
+    // Since Qwen2API-056 (2026-12-01): in this mode the worker is only counted — its log is never
+    // printed —, so the rule above (a line that prints the app's log goes through the mask) never
+    // sees the worker's readings: this is what holds the mask on every one of them, in this branch.
+    const from = lines.findIndex(line => line.startsWith('  retry)'))
+    const till = lines.findIndex((line, at) => at > from && line === '  ;;')
+    assert.equal(lines.slice(from, till).filter(line => /docker logs .*"\$W"/.test(line) && !line.includes('| mask')).length, 0,
+        'every reading of the worker log in the retry branch goes through the mask')
     const stack = 'm04skwsg8kck8ckwkc04ssss'
     const names = [`qwen2api-${stack}-abc123`, `signin-worker-${stack}-abc123`, `dnsproxy-${stack}-abc123`]
     const [app, worker] = names
@@ -421,6 +428,36 @@ test('v2-read.sh retry reads the logs of both containers — since the time wher
         assert.match(stdout, /ab\*\*\*@example\.com/)
         assert.doesNotMatch(stdout, /ab@example|cd@example/)
     }
+
+    // Since Qwen2API-056 (2026-12-01): the lines of the retries are under a ceiling — the first
+    // V2_READ_RETRY_LINES printed, and a word of how many stood behind it.
+    fs.rmSync(calls, { force: true })
+    const ceiling = spawnSync('bash', [script, 'retry'], { encoding: 'utf8', env: { ...process.env, V2_READ_RETRY_LINES: '3' } })
+    assert.equal(ceiling.status, 0, ceiling.stderr)
+    const shown = ceiling.stdout.split('--- whole retries in the app log (Qwen2API-jk9, Qwen2API-6qx)\n')[1].split('\n').slice(0, 6)
+    assert.deepEqual(shown.map(line => line.replace(/^.*\] /, '')), [
+        'stream begun 2 | stream delivered 2 | no-stream begun 3 | no-stream delivered 2',
+        '⚠️ 流式整体重试 (原因: upstream_5xx, 502)', '📝 流式整体重试成功 (原因: upstream_5xx, 502)',
+        '⚠️ 非流式整体重试 (原因: chats_new_timeout)',
+        '(the ceiling: 9 retry lines matched, the first 3 printed — V2_READ_RETRY_LINES raises it)',
+        '--- daily limit (Qwen2API-0mj)'
+    ])
+
+    // And a docker logs that refuses is not passed over in silence: its error used to hide in the
+    // «app lines 1» of the first line, with the counts at zero and the code 0. Now the word stands
+    // before the counts, and the mode ends with 3.
+    const failing = here('read-refused.sh')
+    fs.writeFileSync(failing, lines.flatMap(line => line === anchor ? [line, ...[
+        'docker() {',
+        '  case "$1" in',
+        `    ps) printf '%s\\n' ${names.map(name => `"${name}"`).join(' ')} ;;`,
+        `    logs) case "$*" in *"${worker}") cat "${here('no-such.log')}" ;; *) cat "${here('app.log')}" ;; esac ;;`,
+        '  esac',
+        '}'
+    ]] : [line]).join('\n'))
+    const refused = spawnSync('bash', [failing, 'retry'], { encoding: 'utf8' })
+    assert.equal(refused.status, 3, `the code of a refused docker logs: ${refused.stderr}`)
+    assert.match(refused.stdout, /DOCKER LOGS REFUSED \(app rc 0, worker rc 1\) — the counts and the lines below are not to be trusted/)
 })
 
 // Since Qwen2API-z76 (2026-11-29): the carrying of the host scripts, tools/prod-host/carry.sh. Here its ssh and scp
