@@ -60,6 +60,10 @@
  * that, and said so. (The broken mutant was met on 2026-11-30, in the runner's own check by
  * mutation: a mutant of the spec left half a line behind, and was "caught" by it.)
  *
+ * Since Qwen2API-a85 (2026-12-01): a pid the system has since given to another process is no
+ * longer read as the run that wrote the record — the record says when its run wrote it, and a
+ * live pid whose process began after that is restored over, said in the output.
+ *
  * The runs get the environment of CI's regression job — the variables the gate is given, AGENTS.md
  * "The test gate". On the host's Node 25 tests/signin-errors.test.js fails on its way out with a
  * libuv assert: a red control on it does not mean the test is red — such a file is run in the
@@ -71,10 +75,12 @@
  * holding `original`, `mutant` and `meta.json` — and the record goes once the file is back. A run
  * that finds a record stops with the file it names (exit 4): the tree may still hold the mutant.
  * --restore puts the originals back first — not while the run that wrote a record is still going
- * (its pid is looked at): that is refused with the same code — where the file still holds the
- * mutant, or anything else (that is kept in the record as `found`), and then does what the other
- * arguments say. The journal of a container dies with the container: after a hard stop there,
- * compare the copy with the original (diff -rq) before trusting a run.
+ * (its pid is looked at, and since Qwen2API-a85 its beginning too: a pid the system has given to
+ * another process is not the run, the record is restored over it): that is refused with the same
+ * code — where the file still holds the mutant, or anything else (that is kept in the record as
+ * `found`), and then does what the other arguments say. The journal of a container dies with the
+ * container: after a hard stop there, compare the copy with the original (diff -rq) before
+ * trusting a run.
  *
  * Exit codes: 0 — every mutant caught; 1 — some escaped; 2 — the control is not green; 3 — the
  * arguments are at fault, or the spec is (a BROKEN mutant included), or the journal cannot be
@@ -213,6 +219,48 @@ const alive = pid => {
     try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' }
 }
 
+// When the process of a pid began, in epoch ms — or null when it cannot be told. Windows says it
+// through PowerShell, everything with a /proc — by the process's own start ticks and the time of
+// the boot; both readings are coarser than a tick or two, well within what "began before the
+// record was written" needs to be told by.
+const processStartMs = pid => {
+    if (!Number.isInteger(pid) || pid <= 0) return null
+    if (process.platform === 'win32') {
+        const read = spawnSync('powershell', ['-NoProfile', '-Command',
+            `[long](((Get-Process -Id ${pid}).StartTimeUtc.Ticks - 621355968000000000) / 10000)`],
+        { encoding: 'utf8', windowsHide: true })
+        if (read.status !== 0) return null
+        const ms = Number(`${read.stdout || ''}`.trim())
+        return Number.isFinite(ms) && ms > 0 ? ms : null
+    }
+    try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+        // The field of the start (starttime, the 22nd) stands the 20th from the state, which follows
+        // the name of the process — a name that may hold spaces and brackets of its own.
+        const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).trim().split(' ')[19])
+        const boot = /^btime (\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'))
+        if (!Number.isFinite(ticks) || !boot) return null
+        const hz = Number(`${spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout || ''}`.trim()) || 100
+        return Number(boot[1]) * 1000 + Math.round(ticks * 1000 / hz)
+    } catch { return null }
+}
+
+// The run of a record: a live pid, one whose process began before the record was written — the
+// record's `started` is what the run itself put down, a moment after it began the mutant. The
+// system gives a dead run's pid to another process (Qwen2API-a85, 2026-12-01): a live pid whose
+// process began after that writing is another process's, and the record is restored over it. Five
+// seconds stand for the coarseness of the two readings and the clocks. Where the start time cannot
+// be read — or the record is of an older make and says nothing of the pid — a live pid stays the
+// run, refused as before.
+const RUN_START_SLACK_MS = 5000
+const runAlive = (pid, started) => {
+    if (!alive(pid)) return false
+    const began = processStartMs(pid)
+    const wrote = Date.parse(typeof started === 'string' ? started : '')
+    if (began === null || !Number.isFinite(wrote)) return true
+    return began <= wrote + RUN_START_SLACK_MS
+}
+
 // The records of runs that did not end: each a directory with `original` and `meta.json`. The
 // latter is written last — before the tree is touched — and renamed into place: a record without
 // it was never whole, and no mutant was written after it.
@@ -282,11 +330,17 @@ function restoreJournal(say) {
     let clear = true
     for (const { record, file, id, pid, started } of records) {
         // Since Qwen2API-mhz (2026-11-30): found by the reading review — --restore during a run that
-        // is going on would put the original under the mutant in that run's hands.
+        // is going on would put the original under the mutant in that run's hands. Since Qwen2API-a85
+        // (2026-12-01) a pid the system has since given to another process is not the run any more:
+        // the record is restored over it, said in the output.
         if (alive(pid)) {
-            say(`journal: NOT RESTORED — ${file} (mutant ${id}): the run that wrote the record (pid ${pid}, started ${started}) is still going, and is not interfered with. Run --restore when it has ended. If no such run is going on — the pid may have been given to another process — put the original from ${path.join(record, 'original')} back yourself and delete ${record}`)
-            clear = false
-            continue
+            if (runAlive(pid, started)) {
+                say(`journal: NOT RESTORED — ${file} (mutant ${id}): the run that wrote the record (pid ${pid}, started ${started}) is still going, and is not interfered with. Run --restore when it has ended. If no such run is going on — the pid may have been given to another process — put the original from ${path.join(record, 'original')} back yourself and delete ${record}`)
+                clear = false
+                continue
+            }
+            const began = processStartMs(pid)
+            say(`journal: the pid ${pid} now belongs to another process (began ${began === null ? 'at an unknown time' : new Date(began).toISOString()}) — the run that wrote the record has ended; the record is restored over it (mutant ${id})`)
         }
         const mutantFile = path.join(record, 'mutant')
         try {
@@ -411,7 +465,7 @@ function main(argv, lines) {
         if (records.length > 0) {
             say(`STOP: the journal of a run that did not end is in ${journalDir()} — the tree may still hold a mutant:`)
             for (const { file, id, started, pid } of records) {
-                say(`  ${file} (mutant ${id}, started ${started}, pid ${pid}${alive(pid) ? ' — still going' : ''})`)
+                say(`  ${file} (mutant ${id}, started ${started}, pid ${pid}${runAlive(pid, started) ? ' — still going' : ''})`)
             }
             say('Nothing is judged. Run with --restore to put the original back — once no run that wrote a record is going on.')
             return finish(NOT_RESTORED)
