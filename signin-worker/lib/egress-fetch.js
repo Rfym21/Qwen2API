@@ -539,12 +539,15 @@ function pageTokenState() {
  * @param {string} options.url - The refresh call's address
  * @param {number} options.timeoutMs
  * @param {string} options.sourceId - What the written state names as its source
+ * @param {string} [options.requestId] - What the call carries as x-request-id, for the worker to know the call's
+ *   request by on the page's network when it does not get through (Qwen2API-byl); the page makes one of its own
+ *   when given none
  * @returns {Promise<object>} `{ ok: true, status, expiresAt, msLeft }` when the page now holds a
  *   token with time left; else `{ ok: false, status, code, reason, message? }` with `reason` one of
  *   'refused' (qwen.ai answered, and not with a token), 'network_error', 'timeout', 'aborted',
  *   'page_error'. `tookMs` always. The token is never in it.
  */
-function pageRefreshToken({ url, timeoutMs, sourceId }) {
+function pageRefreshToken({ url, timeoutMs, sourceId, requestId }) {
     return new Promise(resolve => {
         const started = Date.now()
         let settled = false
@@ -585,7 +588,7 @@ function pageRefreshToken({ url, timeoutMs, sourceId }) {
                 source: 'web',
                 // The front end's own form: the date's string without the zone's name in brackets.
                 timezone: new Date().toString().replace(/\s*\(.+\)$/, ''),
-                'x-request-id': uuid(),
+                'x-request-id': requestId || uuid(),
                 // Which page asks: the interceptor sets this on what goes to /auths/* and three
                 // other auth paths, on nothing else. The page says it of itself, wherever it is.
                 'x-request-origin': globalThis.location.origin

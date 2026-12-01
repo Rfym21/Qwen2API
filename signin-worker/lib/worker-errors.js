@@ -37,4 +37,14 @@ class WorkerError extends Error {
     }
 }
 
-module.exports = { WorkerError, STATUS_FOR_CODE }
+/**
+ * How a line names the proxy an account is behind (Qwen2API-byl): by the
+ * letter the application sends with the account — the letter `v2-acc.sh state`
+ * prints for that proxy (tools/prod-host/v2-acc.sh): accounts on one proxy
+ * share it, and its address is on no line —, as `direct` for an account with
+ * none, and as unknown when nothing was said.
+ * @param {?string} label
+ */
+const proxySaid = label => label === 'direct' ? 'direct' : label ? `proxy ${label}` : 'proxy ?'
+
+module.exports = { WorkerError, STATUS_FOR_CODE, proxySaid }

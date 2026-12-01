@@ -71,14 +71,22 @@
  * recognise a challenge page, and it is read when the call is over, never
  * while a frame waits. Seen live once, on 2026-11-24, before the stream was
  * a fetch (egress-fetch.js#streamRefusal).
+ *
+ * Since Qwen2API-byl (2026-12-01) the lines of a failure say what it was: the
+ * proxy the page is behind — by the letter the application gives the account,
+ * the one `v2-acc.sh state` prints; never an address —, and the browser's own
+ * word of it, net::ERR_… (lib/net-failures.js). Of a call made in the page that
+ * word is read off the page's network, which the call itself cannot know; of a
+ * navigation, from the error it throws.
  */
 
 const fs = require('node:fs')
-const { WorkerError } = require('./worker-errors')
+const { WorkerError, proxySaid } = require('./worker-errors')
 const {
     pageCall, pageAbortStream, pageTokenState, pageRefreshToken, readFrontEndVersion, isChallengePage, isHtmlAnswer,
     CODE_FOR_OUTCOME, ABORT_REASON, STREAM_CHANNEL, STREAM_ABORTS, CHALLENGE_HEAD_BYTES, quoted, masked, streamRefusal
 } = require('./egress-fetch')
+const { watchFailures, firstLine, proxyHidden, FAILURE_GRACE_MS } = require('./net-failures')
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 // How long the page gets to say what became of its token.
@@ -121,6 +129,8 @@ const TOKEN_STATE_MS = 2000
  *   (Qwen2API-nch, Qwen2API-ops): with `turn` it waits for the worker's turn, so that the loads of
  *   every account are kept apart; without it — a sign-in, which the login pacer spaces — nothing is
  *   waited for here: the worker tells its queue of the sign-in itself, as it begins
+ * @param {number} [options.failureGraceMs] - How long the worker waits for the page's network to say what became of
+ *   a call the page already reported as not getting through (Qwen2API-byl). Default 250
  */
 function createResidents({
     signer,
@@ -151,6 +161,7 @@ function createResidents({
     tokenRefreshCircuitMs = 60000,
     streamWaitMs = 20000,
     beforeLoad = async () => {},
+    failureGraceMs = FAILURE_GRACE_MS,
     log = () => {},
     onHarvest = () => {},
     onCookies = () => {}
@@ -182,6 +193,27 @@ function createResidents({
 
     const idle = entry => entry.state === 'ready' && entry.inflight === 0 && !entry.exclusive
 
+    // What a line of a failure says of the page's road (Qwen2API-byl): the proxy it is behind, and what the
+    // browser said of the failure. The same of a line that is no failure: the proxy, when the application said it.
+    const roadSaid = (entry, said) => [proxySaid(entry.proxyLabel), said].filter(Boolean).join(', ')
+    const proxyNote = entry => (entry.proxyLabel ? ` — ${proxySaid(entry.proxyLabel)}` : '')
+    // What of the page's proxy is not for a line: its address.
+    const secretsOf = entry => proxyHidden(entry.proxy)
+
+    // The error of a call the page said did not get through, with what the page's network said of it (Qwen2API-byl):
+    // `net` on the error, for the line and for the message to the application. Of a network error only: a timeout
+    // is the call's own timer cutting a silent request, and the browser's word of that is net::ERR_ABORTED — the
+    // page's doing, which says nothing of the road (lib/net-failures.js) —, so the network is not waited for.
+    const inPageFailure = async (outcome, failures) => {
+        const error = new WorkerError(CODE_FOR_OUTCOME[outcome.error] || 'egress_failed',
+            `In-page request failed (${outcome.error}${outcome.message ? `: ${outcome.message}` : ''}).`)
+        if (outcome.error === 'network_error') {
+            await failures.settled()
+            error.net = failures.note()
+        }
+        return error
+    }
+
     /** Resolves once every browser this account had is fully closed. */
     const whenClosed = email => closing.get(email) || Promise.resolve()
 
@@ -210,11 +242,11 @@ function createResidents({
         return { waited, left }
     }
 
-    /** Remove the page from the registry and close its browser (bounded). */
-    function close(entry, reason, timeoutMs = closeMs) {
+    /** Remove the page from the registry and close its browser (bounded). `said`: what the line adds of a failure (Qwen2API-byl). */
+    function close(entry, reason, timeoutMs = closeMs, said = '') {
         if (pages.get(entry.email) === entry) pages.delete(entry.email)
         clearInterval(entry.keepAlive)
-        log('resident-close', `${reason} (${pages.size} pages)`)
+        log('resident-close', `${reason} (${pages.size} pages)${said ? ` — ${said}` : ''}`)
         if (!entry.context) return Promise.resolve()
         let timer
         // A wedged browser must not hold up the caller: stop waiting, move on.
@@ -469,18 +501,36 @@ function createResidents({
         const queued = Date.now() - queuedAt
         const wait = queued ? `, after a wait of ${queued} ms` : ''
         const started = Date.now()
-        const answer = await asked(entry, pageRefreshToken, tokenRefreshTimeoutMs + backstopMs, {
-            url: `${authRoot}/api/v2/auths/refresh`, timeoutMs: tokenRefreshTimeoutMs, sourceId: 'signin-worker'
-        })
+        // What the page's network says if the refresh does not get through (Qwen2API-byl): the call is known
+        // on that network by the id given it here.
+        const failures = watchFailures(entry.page, undefined, failureGraceMs)
+        // What did not get through — for the circuit below. Of a network error alone the page's network is asked
+        // what became of the call (inPageFailure says why a timeout is not).
+        const notThrough = answer => answer?.reason === 'network_error' || answer?.reason === 'timeout'
+        let answer
+        let took
+        let net = null
+        try {
+            answer = await asked(entry, pageRefreshToken, tokenRefreshTimeoutMs + backstopMs, {
+                url: `${authRoot}/api/v2/auths/refresh`, timeoutMs: tokenRefreshTimeoutMs, sourceId: 'signin-worker',
+                requestId: failures.marker
+            })
+            took = Date.now() - started
+            if (answer?.reason === 'network_error') {
+                await failures.settled()
+                net = failures.note()
+            }
+        } finally {
+            failures.stop()
+        }
         // The worker stopped while the page was asked — it drops every page it has, at once —
         // or the page died under the question, a crash: either way it is gone from the registry.
         // Its closing is no failure of the refresh, and is not said as one; the caller sees that
         // the page is gone.
         if (pages.get(entry.email) !== entry) return
-        const took = Date.now() - started
         if (answer?.ok && Number.isFinite(answer.msLeft) && answer.msLeft > 0) {
             entry.tokenCheckedUntil = Date.now() + Math.max(0, Math.min(answer.msLeft - tokenRefreshMarginMs, tokenReadAgainMs))
-            log('token-refresh', `ok (${took} ms, ${Math.round(answer.msLeft / 60000)} min left${wait})`)
+            log('token-refresh', `ok (${took} ms, ${Math.round(answer.msLeft / 60000)} min left${wait})${proxyNote(entry)}`)
             return
         }
         // Said without what qwen.ai may have put in its message beyond its code: the message is for the app's log, when the app gets the refusal itself.
@@ -490,8 +540,8 @@ function createResidents({
             : answer.reason === 'refused' ? `refused, status ${answer.status}${code}`
                 : String(answer.reason)
         entry.tokenRetryAt = Date.now() + tokenRetryMs
-        if (answer?.reason === 'network_error' || answer?.reason === 'timeout') refreshDownUntil.set(entry.proxy, Date.now() + tokenRefreshCircuitMs)
-        log('token-refresh', `failed (${why}, ${took} ms${wait})`)
+        if (notThrough(answer)) refreshDownUntil.set(entry.proxy, Date.now() + tokenRefreshCircuitMs)
+        log('token-refresh', `failed (${why}, ${took} ms${wait}) — ${roadSaid(entry, net)}`)
     }
 
     /**
@@ -515,13 +565,18 @@ function createResidents({
      * Caller holds the account lock.
      * @param {string} email
      * @param {?string} proxy the account's proxy; a different one relaunches the page
+     * @param {?string} [proxyLabel] the letter the application gives that proxy (Qwen2API-byl): kept with the
+     *   page, for its lines
      */
-    async function acquire(email, proxy = null) {
+    async function acquire(email, proxy = null, proxyLabel = null) {
         const current = pages.get(email)
         if (current && current.state === 'ready' && current.proxy === proxy) {
             // Claimed from here — not idle, so not to be evicted — while the
             // page's token is made young enough for the call (Qwen2API-xun).
             current.lastUsed = Date.now()
+            // What the application says of the proxy now stands: letters are given in the order of its accounts,
+            // and an account removed shifts the ones after it (Qwen2API-byl).
+            if (proxyLabel) current.proxyLabel = proxyLabel
             current.inflight++
             try {
                 if (pageTokenRefresh) await freshen(current)
@@ -546,7 +601,7 @@ function createResidents({
         // must not be followed by a launch it cannot see.
         if (stopped) throw new WorkerError('page_closed', 'The worker is shutting down.')
         const entry = {
-            email, proxy, context: null, page: null, state: 'opening',
+            email, proxy, proxyLabel, context: null, page: null, state: 'opening',
             lastUsed: Date.now(), inflight: 0, exclusive: false, polling: false, keepAlive: null,
             // The streams now running on it, by id; what was read of its token (freshen).
             streams: new Set(), tokenCheckedUntil: 0, tokenRetryAt: 0
@@ -607,8 +662,10 @@ function createResidents({
             // a line about a page that died would say what did not happen.
             if (stopped) throw new WorkerError('page_closed', 'The worker is shutting down.')
             // Dropped by whatever closed it — a crash: its close ran, and said
-            // why. It is not said to have died a second time.
-            if (pages.get(email) === entry) await close(entry, 'open_failed')
+            // why. It is not said to have died a second time. What the opening
+            // failed of is said with it: the browser's word of a navigation
+            // that did not get through (Qwen2API-byl).
+            if (pages.get(email) === entry) await close(entry, 'open_failed', undefined, roadSaid(entry, firstLine(error, secretsOf(entry))))
             throw error
         }
     }
@@ -627,6 +684,8 @@ function createResidents({
     async function fetch(entry, request) {
         let backstop = null
         const watch = watchAnswer(entry, request)
+        // What the page's network says if the call does not get through (Qwen2API-byl): the call is known on it by its own id.
+        const failures = watchFailures(entry.page, request.init.headers['x-request-id'], failureGraceMs)
         try {
             const raced = await Promise.race([
                 entry.page.evaluate(pageCall, { ...request, maxBytes, reasons: ABORT_REASON })
@@ -655,10 +714,7 @@ function createResidents({
                     'The resident page could not run the request.')
             }
             const outcome = raced.kept ? fromNetwork(raced.kept) : raced.outcome
-            if (!outcome.ok) {
-                throw new WorkerError(CODE_FOR_OUTCOME[outcome.error] || 'egress_failed',
-                    `In-page request failed (${outcome.error}${outcome.message ? `: ${outcome.message}` : ''}).`)
-            }
+            if (!outcome.ok) throw await inPageFailure(outcome, failures)
             return {
                 status: outcome.status,
                 url: outcome.url,
@@ -671,6 +727,7 @@ function createResidents({
         } finally {
             clearTimeout(backstop)
             watch.stop()
+            failures.stop()
             entry.inflight--
         }
     }
@@ -766,6 +823,7 @@ function createResidents({
         entry.inflight--
         arm()
         const watch = watchAnswer(entry, request)
+        const failures = watchFailures(entry.page, request.init.headers['x-request-id'], failureGraceMs)
         // What the page ends up saying, however it ends: a value either way,
         // so the race below can only reject from the backstop. Deferred by a
         // microtask, so that even a page.evaluate throwing outright is caught.
@@ -807,10 +865,7 @@ function createResidents({
             }
             const { outcome } = settled
             if (!outcome.ok && outcome.error === 'aborted') return { cookies: null, aborted: true }
-            if (!outcome.ok) {
-                throw new WorkerError(CODE_FOR_OUTCOME[outcome.error] || 'egress_failed',
-                    `In-page request failed (${outcome.error}${outcome.message ? `: ${outcome.message}` : ''}).`)
-            }
+            if (!outcome.ok) throw await inPageFailure(outcome, failures)
             // Read once the body is over (Qwen2API-qic): no frame ever waited for it.
             const refusal = streamRefusal(head, start)
             return {
@@ -830,6 +885,7 @@ function createResidents({
             streams.delete(id)
             entry.streams.delete(id)
             watch.stop()
+            failures.stop()
         }
     }
 
@@ -890,7 +946,8 @@ function createResidents({
         } catch (error) {
             // Stopping, or dropped by whatever closed it: the page is not said
             // to have died here — a line about it would say what did not happen.
-            if (!stopped && pages.get(entry.email) === entry) await close(entry, 'operation_failed')
+            // What the navigation failed of is said with its close (Qwen2API-byl).
+            if (!stopped && pages.get(entry.email) === entry) await close(entry, 'operation_failed', undefined, roadSaid(entry, firstLine(error, secretsOf(entry))))
             throw error
         } finally {
             entry.exclusive = false
@@ -903,6 +960,11 @@ function createResidents({
             residentPages: entries.filter(entry => entry.state === 'ready').length,
             maxResidentPages: maxPages
         }
+    }
+
+    /** The letter the application last gave the account's proxy with a call (Qwen2API-byl), or null: for the lines of the worker that are no page's own. */
+    function proxyLabelOf(email) {
+        return pages.get(email)?.proxyLabel ?? null
     }
 
     /**
@@ -928,7 +990,7 @@ function createResidents({
         await Promise.all(entries.map(entry => close(entry, 'shutdown', left)))
     }
 
-    return { acquire, fetch, stream, abort, release, exclusive, get, close: retire, whenClosed, stats, shutdown }
+    return { acquire, fetch, stream, abort, release, exclusive, get, close: retire, whenClosed, stats, proxyLabelOf, shutdown }
 }
 
 module.exports = { createResidents }
