@@ -30,6 +30,23 @@
  * that failed while the app handled it, and a call the app made again after
  * the relay broke — are counted as what they are, not listed as unknown.
  *
+ * Since Qwen2API-byl (2026-12-01) the line of a failure on the road to
+ * qwen.ai — a page that did not open, a call the page reported as not getting
+ * through, a token refresh, a renewal — ends with what it was: the proxy the
+ * page is behind, by the letter `v2-acc.sh state` prints for it, and the
+ * browser's own word of the request, net::ERR_…. Until then it was a status
+ * and a time: the wave of 2026-12-01 — 85 minutes, twelve proxies, about every
+ * second call cut ≈8,15 s after it began — read the same whoever cut it. It is
+ * counted by proxy (`transport.proxy.`, the letter; `direct`; `?` when the
+ * application said none), by the browser's word (`transport.net.`, by its
+ * code: ERR_TUNNEL_CONNECTION_FAILED and ERR_PROXY_* are the proxy's;
+ * ERR_CONNECTION_RESET, ERR_CONNECTION_CLOSED, ERR_EMPTY_RESPONSE and
+ * ERR_HTTP2_* lie beyond it), and by where the line was said
+ * (`transport.line.`). A token renewed says its proxy too
+ * (`tokenRefresh.ok.proxy.`): a wave is told by the proxies that failed and
+ * stood in the same minutes. And the steps of a password sign-in are counted
+ * as the flow reaches them (`signinStep.`), with their times.
+ *
  * Since Qwen2API-jk9 (2026-11-27) the two lines of a whole answer asked for
  * once more are counted the same way: one request whose first attempt died
  * before a byte reached its client is made again — without a stream always,
@@ -126,7 +143,7 @@
 
 // Terminal colors, as the logger writes them on a console.
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
-const WORKER_LINE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) (request|egress-stream|egress|resident-open|resident-close|resident-shutdown|token-refresh|resident-wait|page-load|renew|session|silent-renew|signin-worker|stopping|forget)\b ?(.*)$/
+const WORKER_LINE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z) (request|egress-stream|egress|resident-open|resident-close|resident-shutdown|token-refresh|resident-wait|page-load|renew|session|silent-renew|signin-step|signin-worker|stopping|forget)\b ?(.*)$/
 const APP_LINE = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(ERROR|WARN|INFO|SUCCESS|DEBUG)\] \[([^\]]+)\] ?(.*)$/
 // The app's start-up record prints its flags as an object on the lines after
 // it, and its data save mode (src/server.js): where nothing is meant to be
@@ -237,7 +254,10 @@ const newReport = () => ({
     // Since Qwen2API-056 (2026-11-30): chat requests that failed and no whole retry has taken yet — the names of
     // their counters, the latest line last (TAKES_A_FAILURE); the lines taken, by the counter of the line; and how
     // many retries that took one are not delivered yet. Not printed as they are.
-    untaken: [], taken: new Map(), takenOpen: 0
+    untaken: [], taken: new Map(), takenOpen: 0,
+    // Since Qwen2API-byl (2026-12-01): the steps of a password sign-in the flow reached, and for each how long it
+    // took to get there, in ms. Rendered apart, as a median and a longest. Not printed as they are.
+    signinSteps: new Map()
 })
 
 function bump(report, name, by = 1) {
@@ -383,6 +403,64 @@ function readRemovedEcho(report, level, message, at, opens) {
     return true
 }
 
+// Since Qwen2API-byl (2026-12-01) the line of a failure on the road to qwen.ai ends with what it was: ` — …`,
+// comma-separated — the proxy the page is behind by its letter (`proxy C`: the letter `v2-acc.sh state` prints
+// for it; `direct`; `proxy ?` when the application said nothing), the browser's word of a request that did not
+// get through (`net::ERR_… host/path`, said of the call's own, or of the page's as `page: …`), and otherwise the
+// first line of the error's message. The tail of a failed stream's line keeps what it said before — a refusal's
+// code —, and has the road's part after it, a dash of its own.
+const ROAD_START = / — (?=(?:proxy [A-Z?]|direct)(?:,|$))/
+const ROAD_ONLY = /^(?:proxy [A-Z?]|direct)(?:,|$)/
+const ROAD_PROXY = /(?:^|, )((?:proxy [A-Z?])|direct)(?=,|$)/
+// The browser's word of a request that did not get through — not net::ERR_ABORTED: that one is an aborted request,
+// taken by a navigation, by a script of the page or by the call's own timer when qwen.ai fell silent — a word of
+// the page's, not of the road (signin-worker/lib/net-failures.js).
+const ROAD_NET = /\bnet::(ERR_(?!ABORTED\b)[A-Z0-9_]+)/g
+// The worker's codes of a call that did not get through the page, or of a browser that would not run, are
+// `egress_failed`, `egress_timeout` and `browser_error` (signin-worker/lib/worker-errors.js). Of them, a line is a
+// failure on the road when the page itself reported a network error (`egress_failed`: the call's request failed in
+// the browser) or when the browser's word is on the line. `egress_timeout` and `browser_error` alone are none:
+// silence past a timer, a wedged renderer, a WAF page answering the auth form with 403 — whatever proxy they
+// name. Nor is a refusal of qwen.ai's, bad credentials, a page's own script.
+const onRoad = (code, road) => code === 'egress_failed' || saidNet(road)
+
+/**
+ * The tail of a line of failure, and its part about the road since Qwen2API-byl.
+ * @param {string} [tail] - What the line says after its first ` — `
+ * @returns {[?string, ?string]} what was said before the road's part, and the road's part; either may be null
+ */
+const splitRoad = tail => {
+    if (!tail) return [null, null]
+    // The road's part alone — a failed stream's line that says nothing of a refusal before it.
+    if (ROAD_ONLY.test(tail)) return [null, tail]
+    const at = tail.search(ROAD_START)
+    return at < 0 ? [tail, null] : [tail.slice(0, at) || null, tail.slice(at + 3)]
+}
+
+/** Whether the browser's word is on what a line says: a net::ERR_… code that is not ERR_ABORTED. (A pattern of its own, without the flag that counts.) */
+const ROAD_NET_AT = /\bnet::ERR_(?!ABORTED\b)[A-Z0-9_]+/
+const saidNet = road => Boolean(road) && ROAD_NET_AT.test(road)
+
+/**
+ * Count what a line of failure on the road says (Qwen2API-byl): the proxy — under `transport.proxy.`, by its
+ * letter, `direct` and `?` being names of their own —, the browser's word of it under `transport.net.`, by its
+ * code, and the line itself under `transport.line.`, by where it was said. Only of a failure on the road: a line
+ * that names a proxy and is none (a refused sign-in, a script of the page) counts for nothing here.
+ * @param {string} road - What the line says after its last dash
+ * @param {string} where - `request`, `stream`, `page`, `tokenRefresh` or `silentRenew`
+ * @param {boolean} isRoad - Whether the line is a failure on the road
+ */
+function readTransport(report, road, where, isRoad) {
+    if (!road || !isRoad) return
+    const proxy = ROAD_PROXY.exec(road)
+    if (proxy) {
+        const name = proxy[1]
+        bump(report, `transport.proxy.${name === 'direct' ? 'direct' : name === 'proxy ?' ? '?' : name.slice('proxy '.length)}`)
+    }
+    for (const found of road.matchAll(ROAD_NET)) bump(report, `transport.net.${found[1]}`)
+    bump(report, `transport.line.${where}`)
+}
+
 function readWorkerLine(report, event, detail, at) {
     report.lines.worker++
     let found
@@ -418,17 +496,23 @@ function readWorkerLine(report, event, detail, at) {
             else if ((found = /^(\S+) ([a-z_]+) \(\d+ ms\)( — (.+))?$/.exec(detail))) {
                 bump(report, `stream.failed.${found[2]}`)
                 // A stream that ended with an error is said the same of a 2xx answer that began as a refusal
-                // (Qwen2API-qic): counted beside its error, not instead of it.
-                const refusal = bodyRefusal(found[4])
+                // (Qwen2API-qic): counted beside its error, not instead of it. Since Qwen2API-byl the line ends
+                // with what the failure was, after the refusal's part (splitRoad).
+                const [refused, road] = splitRoad(found[4])
+                const refusal = bodyRefusal(refused)
                 if (refusal) bump(report, `stream.refused.${refusal.code}`)
+                readTransport(report, road, 'stream', onRoad(found[2], road))
             } else bump(report, 'unparsed.worker')
             return
         case 'request': {
             // The app's calls are POSTs to a route; anything else that reached the
-            // worker is listed under "other". The line ends with how long the call took.
-            if ((found = /^(\w+) (\S+) -> (\d{3}) (\d+)ms$/.exec(detail)) || (found = /^(\w+) (\S+) -> (\d{3}) /.exec(detail))) {
+            // worker is listed under "other". The line ends with how long the call took, and since Qwen2API-byl a
+            // failure's with what the failure was.
+            if ((found = /^(\w+) (\S+) -> (\d{3}) (\d+)ms(?: — (.+))?$/.exec(detail)) || (found = /^(\w+) (\S+) -> (\d{3}) /.exec(detail))) {
                 const route = found[1] === 'POST' && /^\/\w+$/.test(found[2]) ? found[2].slice(1) : 'other'
                 bump(report, `workerHttp.${route}.${found[3]}`)
+                // Since Qwen2API-byl a failure's line ends with what the failure was: its code first, then the road (readTransport).
+                readTransport(report, found[5], 'request', onRoad(found[5]?.split(',')[0], found[5]))
                 // An egress call the worker gave up on, by how long it waited (Qwen2API-jk9, Qwen2API-2ba): the
                 // line does not say which call it was, the time it took does — against the limits the app gives
                 // its calls (GENERATION_LIMIT_MS, COMPLETIONS_LIMIT_MS). A line without one is counted as it is.
@@ -450,14 +534,24 @@ function readWorkerLine(report, event, detail, at) {
             } else bump(report, 'unparsed.worker')
             return
         case 'resident-close':
-            if ((found = /^([a-z_]+) \(/.exec(detail))) bump(report, `pages.closed.${found[1]}`)
-            else bump(report, 'unparsed.worker')
+            if ((found = /^([a-z_]+) \((\d+) pages\)( — (.+))?$/.exec(detail))) {
+                bump(report, `pages.closed.${found[1]}`)
+                // A page that did not open, or whose navigation failed, says since Qwen2API-byl what the failure was: on the road
+                // when the browser's word is in it.
+                readTransport(report, found[4], 'page', saidNet(found[4]))
+            } else bump(report, 'unparsed.worker')
             return
         case 'token-refresh': {
-            // The page's token, renewed in place (Qwen2API-xun). Of a failure, why — by what the line says before the time it took.
-            if (/^ok \(/.test(detail)) bump(report, 'tokenRefresh.ok')
-            else if ((found = /^failed \((.+?), \d+ ms(?:, after a wait of \d+ ms)?\)$/.exec(detail))) {
+            // The page's token, renewed in place (Qwen2API-xun). Of a failure, why — by what the line says before the time it took;
+            // since Qwen2API-byl, of what it was after it (readTransport). A token renewed says behind which proxy since then.
+            if ((found = /^ok \(.+?(?:, after a wait of \d+ ms)?\)(?: — proxy ([A-Z]))?$/.exec(detail))) {
+                bump(report, 'tokenRefresh.ok')
+                if (found[1]) bump(report, `tokenRefresh.ok.proxy.${found[1]}`)
+            } else if ((found = /^failed \((.+?), \d+ ms(?:, after a wait of \d+ ms)?\)(?: — (.+))?$/.exec(detail))) {
                 bump(report, `tokenRefresh.failed.${/^(refused|network_error|timeout|aborted|page_error)/.exec(found[1])?.[1] || 'no answer'}`)
+                // On the road when the page reported a network error, or the browser's word is on the line; a refusal
+                // of qwen.ai's is not, nor is a timeout by itself.
+                readTransport(report, found[2], 'tokenRefresh', found[1].startsWith('network_error') || saidNet(found[2]))
             } else bump(report, 'unparsed.worker')
             return
         }
@@ -499,10 +593,25 @@ function readWorkerLine(report, event, detail, at) {
             else bump(report, 'unparsed.worker')
             return
         case 'silent-renew':
-            if ((found = /^failed \((\w+)\)/.exec(detail))) bump(report, `silentRenew.failed.${found[1]}`)
-            else if (/^ok/.test(detail)) bump(report, 'silentRenew.ok')
+            if ((found = /^failed \((\w+)\)(?: — (.+))?$/.exec(detail))) {
+                bump(report, `silentRenew.failed.${found[1]}`)
+                readTransport(report, found[2], 'silentRenew', saidNet(found[2]))
+            } else if (/^ok/.test(detail)) bump(report, 'silentRenew.ok')
             else bump(report, 'unparsed.worker')
             return
+        case 'signin-step': {
+            // A step of a password sign-in as the flow reached it (Qwen2API-byl), and how long it took to get there:
+            // the sign-ins of 2026-12-01 took 2,7 s longer than the day's before them, and no line said which step had grown.
+            if ((found = /^([^\d(]+?) \((\d+) ms\)(?: — proxy ([A-Z]))?$/.exec(detail))) {
+                // `/auth loaded` is authLoaded, `token read` is tokenRead: a name of a counter, each step its own.
+                const step = found[1].split(/[^a-z]+/i).filter(Boolean)
+                    .map((word, at) => (at ? word[0].toUpperCase() + word.slice(1) : word)).join('')
+                bump(report, `signinStep.${step}`)
+                if (found[3]) bump(report, `signinStep.${step}.proxy.${found[3]}`)
+                report.signinSteps.set(step, [...(report.signinSteps.get(step) || []), Number(found[2])])
+            } else bump(report, 'unparsed.worker')
+            return
+        }
         case 'signin-worker':
             if ((found = /\(browser: (.+)\)$/.exec(detail))) {
                 bump(report, 'worker.started')
@@ -916,6 +1025,19 @@ function complaints(report) {
     if (count('pageLoad.packed')) why.push(`${count('pageLoad.packed')} page load(s) began closer than planned: the line was longer than its limit`)
     const died = PAGE_DEATHS.reduce((sum, reason) => sum + count(`pages.closed.${reason}`), 0)
     if (died) why.push(`${died} resident page(s) died (not evicted or shut down)`)
+    // Since Qwen2API-byl a failure on the road names the proxy, by its letter, and the browser's word of it. One on
+    // several proxies in one window is the shape of 2026-12-01 — 85 minutes, twelve proxies —, and what tells the
+    // proxy's from qwen.ai's is the word: said by both, the proxies and the words.
+    const roads = [...report.counts].filter(([name]) => name.startsWith('transport.proxy.'))
+    // A wave is several: on more than one proxy, or three and more failures. One or two on one proxy are said by the
+    // complaints above already, and are not made to look like a wave.
+    if (roads.length >= 2 || total(report, 'transport.line.') >= 3) {
+        const words = [...report.counts].filter(([name]) => name.startsWith('transport.net.'))
+        why.push(`${total(report, 'transport.line.')} failure(s) on the road to qwen.ai, on ${roads.length} prox${roads.length === 1 ? 'y' : 'ies'}: ${
+            roads.sort(([a], [b]) => a.localeCompare(b)).map(([name, hits]) => `${name.slice('transport.proxy.'.length)} ${hits}`).join(', ')}${
+            words.length ? `; the browser said: ${words.sort((a, b) => b[1] - a[1]).map(([name, hits]) => `${name.slice('transport.net.'.length)} ${hits}`).join(', ')}` : ''
+        }`)
+    }
     // What became of a removed account's browser profile (the worker's `forget` lines, readWorkerLine): one
     // that could not be removed stays on the disk, and a mark that could not be read leaves its profile for good.
     // Each count is said by its name, as the listing under "accounts forgotten" shows it.
@@ -986,8 +1108,31 @@ function render(report) {
             out.push(listing(report, prefix))
         }
     }
+    if (report.signinSteps.size) {
+        // The steps of a password sign-in (Qwen2API-byl): how many flows reached each, and how long it took to get
+        // there since the flow began — the median, and the longest. In the order of the flow; a step not of it, first.
+        const flow = ['begun', 'authLoaded', 'formReady', 'formFilled', 'submitted', 'leftAuth', 'tokenRead']
+        const place = step => (flow.includes(step) ? flow.indexOf(step) : -1)
+        out.push('password sign-ins, by step (flows that reached it; median and longest ms since the flow began)')
+        for (const step of [...report.signinSteps.keys()].sort((a, b) => place(a) - place(b))) {
+            const times = [...report.signinSteps.get(step)].sort((a, b) => a - b)
+            out.push(`    ${step}  ${times.length}; ${times[Math.floor(times.length / 2)]} / ${times[times.length - 1]}`)
+        }
+        // By proxy, by its letter: how many flows began behind one, and how many of them read their token.
+        const byProxy = step => [...report.counts]
+            .filter(([name]) => name.startsWith(`signinStep.${step}.proxy.`))
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([name, hits]) => `${name.slice(`signinStep.${step}.proxy.`.length)} ${hits}`).join(', ')
+        if (byProxy('begun') || byProxy('tokenRead')) {
+            out.push(`    by proxy — begun: ${byProxy('begun') || 'none'}; token read: ${byProxy('tokenRead') || 'none'}`)
+        }
+    }
     section('resident pages', 'pages.')
     section("the page's token, renewed in place", 'tokenRefresh.')
+    // Since Qwen2API-byl: a failure on the road to qwen.ai, by what its line says of it.
+    section('failures on the road to qwen.ai, by proxy (the letter of v2-acc.sh state; ? = the application named none)', 'transport.proxy.')
+    section('failures on the road, by the browser’s word', 'transport.net.')
+    section('failures on the road, by where the line was said', 'transport.line.')
     section('navigations that waited for the page’s streams', 'pageWait.')
     section('page loads that waited for a turn', 'pageLoad.')
     section('accounts forgotten: what became of their browser profiles', 'forget.')

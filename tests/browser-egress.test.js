@@ -563,7 +563,7 @@ test('an unauthorized chats/new is recovered inside the request: live reload, th
 
     assert.equal(await generateChatID(account.token, MODEL, account), 'chat-after-reload')
     assert.deepEqual(worker.routes(), ['/egress', '/renew', '/egress'])
-    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true })
     // The retry is the same call again, on the reloaded page: no Bearer of the app's on either.
     assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false])
     // The retry's jar is folded in like any other answer.
@@ -718,7 +718,7 @@ test('still refused after the reload: one retry, then the failure; the full re-l
     assert.deepEqual(worker.routes(), ['/egress', '/renew', '/egress'])
 
     await until(() => worker.count('/session') === 1)
-    assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, proxyLabel: 'direct', force: true })
     await until(() => current()?.token === signedIn.token)
     assert.equal(account.token, tokenWith('initial'), 'an account the manager does not know is left alone')
     // The request kept its own failure; nothing was replayed directly.
@@ -738,7 +738,7 @@ test('a dead profile is re-logged in with the password before the retry', async 
 
         assert.equal(await generateChatID(account.token, MODEL, account), 'after-relogin', code)
         assert.deepEqual(worker.routes(), ['/egress', '/renew', '/session', '/egress'], code)
-        assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, force: true })
+        assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, proxyLabel: 'direct', force: true })
         assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false])
         assert.equal(account.token, signedIn.token)
     }
@@ -1197,7 +1197,7 @@ test('an unauthorized direct chats/new invalidates the session and renews it liv
     await assert.rejects(generateChatID(account.token, MODEL, account), { code: 'upstream_session_unauthorized' })
     assert.equal(current(), undefined, 'the refused session leaves the store at once')
     await until(() => current()?.token === renewed.token)
-    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true })
     assert.equal(account.token, renewed.token)
     assert.equal(worker.count('/egress'), 0)
 })
@@ -2079,7 +2079,7 @@ test('Qwen2API-jr9: a page logged out — chats/new is refused, the page is relo
     page.token = null
     assert.equal(await generateChatID(account.token, MODEL, account), 'chat-1')
     assert.deepEqual(worker.routes(), ['/egress', '/renew', '/egress'])
-    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true })
     assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false])
     assert.equal(worker.count('/session'), 0)
 })
@@ -2094,7 +2094,7 @@ test('Qwen2API-jr9: refused again after the reload — one retry with no authori
     assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false])
     // The re-login is not on the request's path, and it is one.
     await until(() => worker.count('/session') === 1)
-    assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, proxyLabel: 'direct', force: true })
     await until(() => current()?.token === tokenWith('signed-in'))
     assert.deepEqual(direct, [])
 })
@@ -2120,7 +2120,7 @@ test('Qwen2API-jr9: completions on a page logged out — refused, reloaded, exac
     }
     assert.deepEqual(worker.routes(), ['/egress', '/egress', '/renew', '/egress'])
     assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false, false])
-    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true })
     assert.equal(worker.count('/session'), 0, 'a reload is all it took')
 })
 
@@ -2279,7 +2279,7 @@ test('egressJson: a session refused is recovered inside the call — live reload
     const response = await browserEgress.egressJson({ account, url: CHAT_INFO })
     assert.deepEqual(response.data, CHAT)
     assert.deepEqual(worker.routes(), ['/egress', '/renew', '/egress'])
-    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, force: true })
+    assert.deepEqual(worker.sent('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true })
     // The retry rides the page's session, not a token of the store's.
     assert.deepEqual(worker.sent('/egress').map(bringsBearer), [false, false])
     assert.equal(current().token, tokenWith('renewed'))

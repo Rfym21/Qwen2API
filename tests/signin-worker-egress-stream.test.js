@@ -1526,7 +1526,9 @@ test('Qwen2API-qic: a stream that ends with an error after a 2xx answer that beg
   assert.equal(rest[0].code, 'egress_failed')
   assert.match(rest[0].message, /network_error/)
   assert.equal(rest[0].refusal, 'unauthorized')
-  assert.deepEqual(streamSaid(lines), ['egress-stream /api/v2/chat/completions egress_failed (N ms) — code unauthorized'])
+  // The line ends with what the worker was told of the account's road (Qwen2API-byl): nothing, here — and then with
+  // what the failure was, as the message's first line says of it.
+  assert.deepEqual(streamSaid(lines), ['egress-stream /api/v2/chat/completions egress_failed (N ms) — code unauthorized — proxy ?, In-page request failed (network_error: Failed to fetch).'])
   // The page is none the worse.
   assert.equal((await health()).residentPages, 1)
 })
@@ -1697,7 +1699,7 @@ test('Qwen2API-qic: a stream that falls silent after a 2xx answer began as a ref
   assert.equal(rest[0].code, 'egress_timeout')
   assert.equal(rest[0].refusal, 'unauthorized')
   assert.ok(Date.now() - since >= 190, 'the stream was cut before its silence ran out')
-  assert.deepEqual(streamSaid(lines), ['egress-stream /api/v2/chat/completions egress_timeout (N ms) — code unauthorized'])
+  assert.deepEqual(streamSaid(lines), ['egress-stream /api/v2/chat/completions egress_timeout (N ms) — code unauthorized — proxy ?, In-page request failed (timeout).'])
   // The page is none the worse.
   assert.equal((await health()).residentPages, 1)
 })
@@ -1841,7 +1843,7 @@ test('a script of the page cutting the stream’s request is the page’s fault,
   })
   // The relay ends, with the failure said by its name.
   assert.deepEqual(events.map(event => [event.type, event.code]), [['error', 'page_fault']])
-  assert.ok(said.some(line => /egress-stream \/api\/v2\/chat\/completions page_fault \(\d+ ms\)$/.test(line)), said.join('\n'))
+  assert.ok(said.some(line => /egress-stream \/api\/v2\/chat\/completions page_fault \(\d+ ms\) — proxy \?, In-page request failed \(aborted_in_page\)\.$/.test(line)), said.join('\n'))
   assert.equal(said.some(line => /cancelled/.test(line)), false, 'a cut request was logged as the app going away')
   assert.equal((await health()).residentPages, 1)
 })

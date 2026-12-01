@@ -81,13 +81,27 @@
  *   page-load waited (…[, a long line packed])             how long a load waited for its turn
  *   renew no reload (…)                                      a renewal answered by a session that turned live meanwhile
  *
+ * Since Qwen2API-byl (2026-12-01) the line of a failure says what it was: the
+ * proxy the account is behind — by the letter the application sends with it
+ * (`proxyLabel`: the letter `v2-acc.sh state` prints for that proxy, never its
+ * address) —, and the browser's own word of a request that did not get
+ * through, net::ERR_… (lib/net-failures.js). The same word is in the message
+ * of the error the application gets. And the steps of a password sign-in are
+ * said as they are reached:
+ *
+ *   signin-step <step> (N ms)[ — proxy <letter>]
+ *   token-refresh failed (network_error, 8183 ms) — proxy C, net::ERR_CONNECTION_RESET auth.qwen.ai/api/v2/auths/refresh
+ *   resident-close open_failed (3 pages) — proxy C, page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/
+ *   request POST /egress -> 502 8188ms — egress_failed, proxy C, net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chats/new
+ *
  * Design: docs/browser-egress-design.md.
  */
 const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
-const { WorkerError, STATUS_FOR_CODE } = require('./lib/worker-errors')
+const { WorkerError, STATUS_FOR_CODE, proxySaid } = require('./lib/worker-errors')
+const { firstLine, proxyHidden, FAILURE_GRACE_MS } = require('./lib/net-failures')
 const { normalizeEgress, answerNote } = require('./lib/egress-fetch')
 const { createResidents } = require('./lib/resident-pages')
 const { createLoginPacer } = require('./lib/login-pacer')
@@ -237,7 +251,10 @@ function createServer(overrides = {}) {
         // request the worker takes for the account takes the deletion back.
         forgetGraceMs: overrides.forgetGraceMs ?? envCount('SIGNIN_FORGET_GRACE_MS', 120000),
         // How many rounds /forget takes (handleForget); tests make it one.
-        forgetRounds: overrides.forgetRounds ?? FORGET_ROUNDS
+        forgetRounds: overrides.forgetRounds ?? FORGET_ROUNDS,
+        // How long the worker waits for a page's network to say what became of a call the page reported as not
+        // getting through (Qwen2API-byl; lib/net-failures.js).
+        failureGraceMs: overrides.failureGraceMs ?? FAILURE_GRACE_MS
     }
 
     fs.mkdirSync(config.dataDir, { recursive: true })
@@ -326,7 +343,32 @@ function createServer(overrides = {}) {
         cookies: entry.cookies
     })
 
-    function remember(email, harvested, proxy) {
+    // What an error says to the application and to the log (Qwen2API-byl): the first line of its message — of a
+    // navigation, where its net::ERR_… stands —, and what the page's network said of a call that did not get through.
+    // Nothing of the proxy's address is in it.
+    const said = (error, proxy) => [firstLine(error, proxyHidden(proxy)), error?.net].filter(Boolean).join(' — ')
+    // What a line says of a failure: the network's word when there is one — it is the diagnosis —, else the first
+    // line of the message. The proxy by its letter comes first — and is not spoken of when nothing is known of the
+    // account (`proxyLabel` undefined).
+    const lineSaid = (error, proxy, proxyLabel) => [
+        proxyLabel === undefined ? '' : proxySaid(proxyLabel),
+        error?.net || firstLine(error, proxyHidden(proxy))
+    ].filter(Boolean).join(', ')
+
+    // What the worker knows of an account's road (Qwen2API-byl) before anything is done for it: the proxy its page
+    // goes by, and the letter the application gives it — what this request says first, then what the page kept, then the session.
+    const roadOf = (email, proxy, proxyLabel) => ({
+        proxy: proxy ?? residents.get(email)?.proxy ?? sessions.get(email)?.proxy ?? null,
+        proxyLabel: proxyLabel ?? residents.proxyLabelOf(email) ?? sessions.get(email)?.proxyLabel ?? null
+    })
+
+    // The letter the application gives an account's proxy (Qwen2API-byl): a capital letter, or `direct` for an account
+    // with none. Anything else is as nothing — a wrong word must not cost a call.
+    const parseProxyLabel = body => (body.proxyLabel === 'direct' || (typeof body.proxyLabel === 'string' && /^[A-Z]$/.test(body.proxyLabel))
+        ? body.proxyLabel
+        : undefined)
+
+    function remember(email, harvested, proxy, proxyLabel = residents.proxyLabelOf(email)) {
         const previous = sessions.get(email)
         clearTimeout(previous?.timer)
         const entry = {
@@ -335,6 +377,8 @@ function createServer(overrides = {}) {
             cookies: harvested.cookies,
             harvestedAt: Date.now(),
             proxy: proxy ?? previous?.proxy ?? null,
+            // The letter stands until the application says another (Qwen2API-byl).
+            proxyLabel: proxyLabel ?? previous?.proxyLabel ?? null,
             timer: null
         }
         // Keep the profile warm: renew silently at a fraction of the remaining TTL.
@@ -470,12 +514,15 @@ function createServer(overrides = {}) {
         tokenReadAgainMs: config.tokenReadAgainMs,
         tokenRefreshCircuitMs: config.tokenRefreshCircuitMs,
         streamWaitMs: config.streamWaitMs,
+        failureGraceMs: config.failureGraceMs,
         beforeTokenRefresh: tokenRefreshes.wait,
         // A sign-in on a resident page tells the queue itself, when it begins (fullLogin).
         beforeLoad: ({ turn } = {}) => (turn === false ? undefined : pageLoads.wait())
     })
 
     async function silentRenew(email) {
+        // Read before the cache is dropped: the session's entry is where the proxy was last named.
+        const road = sessions.get(email)
         try {
             // Shared like any other renewal: a forced /renew that lands while
             // the timer's reload is running joins it, not a second reload.
@@ -485,12 +532,13 @@ function createServer(overrides = {}) {
         } catch (error) {
             // Drop the cache; the app re-logins with the password via /session.
             forget(email)
-            log('silent-renew', `failed (${error.code || 'error'})`)
+            // What the renewal failed of (Qwen2API-byl): the proxy by its letter, and the browser's word of it.
+            log('silent-renew', `failed (${error.code || 'error'}) — ${[proxySaid(road?.proxyLabel), firstLine(error, proxyHidden(road?.proxy))].filter(Boolean).join(', ')}`)
             return null
         }
     }
 
-    async function liveRenew(email, proxy) {
+    async function liveRenew(email, proxy, proxyLabel = null) {
         const cached = sessions.get(email)
         const effectiveProxy = proxy ?? cached?.proxy ?? null
         if (!cached && !fs.existsSync(profileDir(email))) {
@@ -504,7 +552,7 @@ function createServer(overrides = {}) {
         // session was refused gets its reload, whoever joined the renewal.
         const outcome = await withBrowserContext(email, effectiveProxy,
             async context => ({ reloaded: await signer.renew(context, { chatOrigin: config.chatOrigin, timeoutMs: config.timeoutMs }) }),
-            { unless: () => (insisting.has(email) ? undefined : fresh(email)) })
+            { unless: () => (insisting.has(email) ? undefined : fresh(email)), proxyLabel })
         // The cache answered: its entry. Else what the reload harvested.
         return outcome.reloaded ? outcome : { answered: outcome }
     }
@@ -517,8 +565,10 @@ function createServer(overrides = {}) {
      * `unless` is asked under the account's lock, before anything else: when it
      * returns something other than undefined, that is the operation's answer, and
      * no turn is taken and no page touched.
+     *
+     * `proxyLabel` (Qwen2API-byl) is the letter the application gives the account's proxy: a resident page keeps it for its lines.
      */
-    async function withBrowserContext(email, proxy, operation, { turn = true, unless } = {}) {
+    async function withBrowserContext(email, proxy, operation, { turn = true, unless, proxyLabel = null } = {}) {
         return serialized(email, async () => {
             // The worker is stopping: a request that reached it late launches and reloads nothing.
             if (halting) throw new WorkerError('page_closed', 'The worker is shutting down.')
@@ -529,7 +579,10 @@ function createServer(overrides = {}) {
             // A null proxy means "whatever the account already uses".
             const resident = residents.get(email)
             const wanted = proxy ?? resident?.proxy ?? null
-            if (resident && resident.proxy === wanted) return residents.exclusive(resident, operation, { turn })
+            if (resident && resident.proxy === wanted) {
+                if (proxyLabel) resident.proxyLabel = proxyLabel
+                return residents.exclusive(resident, operation, { turn })
+            }
             if (resident) await residents.close(resident, 'proxy_changed')
             // The page may still be closing (crash, eviction): its browser
             // holds the profile lock until it is gone.
@@ -563,12 +616,14 @@ function createServer(overrides = {}) {
     }
 
     /** One real sign-in: in line for a slot first, the browser flow under the account lock. */
-    async function fullLogin(email, password, proxy, force) {
+    async function fullLogin(email, password, proxy, force, proxyLabel = null) {
         const slot = pacer.admit()
         if (slot.waitMs > 0) {
             log('session', `queued (${Math.ceil(slot.waitMs)}ms)`)
             await sleep(slot.waitMs)
         }
+        // The proxy by its letter, on the lines of the flow (Qwen2API-byl), when the application gave one.
+        const road = proxyLabel ? ` — ${proxySaid(proxyLabel)}` : ''
         const harvested = await withBrowserContext(email, proxy, async context => {
             // The wait above is long enough for a lazy page open or a silent
             // renewal to have produced the session asked for here.
@@ -579,13 +634,17 @@ function createServer(overrides = {}) {
             // accounts for it alone. The queue is told right here, as late as
             // may be, so that what follows keeps a gap away from this load.
             pageLoads.note()
-            return signer.signin(context, { email, password, chatOrigin: config.chatOrigin, timeoutMs: config.timeoutMs })
-        }, { turn: false })
+            // What the flow says of itself as it goes (Qwen2API-byl): which step it reached, and how long it took to get there.
+            return signer.signin(context, {
+                email, password, chatOrigin: config.chatOrigin, timeoutMs: config.timeoutMs,
+                onStep: (step, ms) => log('signin-step', `${step} (${ms} ms)${road}`)
+            })
+        }, { turn: false, proxyLabel })
         if (!harvested) {
             log('session', 'cached')
             return shape(sessions.get(email))
         }
-        const entry = remember(email, harvested, proxy)
+        const entry = remember(email, harvested, proxy, proxyLabel)
         log('session', `acquired (${sessions.size} sessions)`)
         return shape(entry)
     }
@@ -602,7 +661,7 @@ function createServer(overrides = {}) {
         return body.force === true
     }
 
-    async function handleSession(body) {
+    async function handleSession(body, scope = {}) {
         const email = parseEmail(body)
         askedFor(email)
         const { password } = body
@@ -611,6 +670,8 @@ function createServer(overrides = {}) {
         }
         const force = parseForce(body)
         const proxy = parseProxy(body)
+        // What the request says of the account's road (Qwen2API-byl), for the line of a failure.
+        Object.assign(scope, roadOf(email, proxy, parseProxyLabel(body)))
         // A live session answers for the password. One "add account" is one
         // login, however many /session calls the app makes of it.
         const live = force ? undefined : fresh(email)
@@ -623,7 +684,7 @@ function createServer(overrides = {}) {
             log('session', 'joined')
             return running
         }
-        const login = fullLogin(email, password, proxy, force)
+        const login = fullLogin(email, password, proxy, force, scope.proxyLabel)
         const tracked = login.finally(() => { if (logins.get(email) === tracked) logins.delete(email) })
         logins.set(email, tracked)
         return tracked
@@ -634,12 +695,13 @@ function createServer(overrides = {}) {
      * share its result instead of queueing a reload of their own.
      * @param {boolean} [forced] - The caller that starts it invalidated the session
      * @param {boolean} [quiet] - The caller reports the outcome in its own words
+     * @param {?string} [proxyLabel] - The letter the application gives the account's proxy (Qwen2API-byl)
      */
-    function liveRenewShared(email, proxy, forced = false, quiet = false) {
+    function liveRenewShared(email, proxy, forced = false, quiet = false, proxyLabel = null) {
         if (!renewing.has(email)) {
-            const task = liveRenew(email, proxy).then(outcome => {
+            const task = liveRenew(email, proxy, proxyLabel).then(outcome => {
                 // Nothing reloaded: the session turned live while the renewal waited (liveRenew).
-                if (outcome.reloaded) remember(email, outcome.reloaded, proxy)
+                if (outcome.reloaded) remember(email, outcome.reloaded, proxy, proxyLabel)
                 // One line per reload: the callers that joined it do not log
                 // their own, or a burst would read as a burst of reloads.
                 if (!quiet) log('renew', `${outcome.reloaded ? `ok${forced ? ' (forced)' : ''}` : 'no reload'} (${sessions.size} sessions)`)
@@ -663,29 +725,31 @@ function createServer(overrides = {}) {
      * for as long as that lasted. The refused entry is dropped first, so a
      * reload that fails leaves nothing behind to hand it out again.
      */
-    async function handleRenew(body) {
+    async function handleRenew(body, scope = {}) {
         const email = parseEmail(body)
         askedFor(email)
         const proxy = parseProxy(body)
         const force = parseForce(body)
+        // Before the refused entry is dropped: the road is read off the page and the session too (Qwen2API-byl).
+        Object.assign(scope, roadOf(email, proxy, parseProxyLabel(body)))
         if (force) forget(email)
         else if (fresh(email)) return shape(fresh(email))
-        return liveRenewShared(email, proxy, force)
+        return liveRenewShared(email, proxy, force, false, scope.proxyLabel)
     }
 
-    async function handleEgress(req, res, body) {
+    async function handleEgress(req, res, body, scope = {}) {
         const email = parseEmail(body)
         askedFor(email)
-        const proxy = parseProxy(body)
         const request = normalizeEgress(body, {
             chatOrigin: config.chatOrigin,
             defaultTimeoutMs: config.timeoutMs,
             maxTimeoutMs: config.egressMaxTimeoutMs
         })
+        // The proxy the page goes by, and the letter the application gives it (Qwen2API-byl), for the lines of a failure.
+        Object.assign(scope, roadOf(email, parseProxy(body), parseProxyLabel(body)))
         // The lock covers finding or opening the page only; the call itself
         // runs free, so calls on one page stay concurrent.
-        const entry = await serialized(email, () => residents.acquire(email,
-            proxy ?? residents.get(email)?.proxy ?? sessions.get(email)?.proxy ?? null))
+        const entry = await serialized(email, () => residents.acquire(email, scope.proxy, scope.proxyLabel))
         if (request.stream) return relayEgress(req, res, entry, request)
         const result = await residents.fetch(entry, request)
         // What qwen.ai answered, beyond the status (Qwen2API-0c6): a challenge page, a refusal in the body, the headers and the start of a body that is no 2xx.
@@ -783,8 +847,14 @@ function createServer(overrides = {}) {
             // A stream that ends with an error is said the same of a 2xx answer that began as a
             // refusal: the error carries it (resident-pages.js#stream).
             const { refusal } = error
-            log('egress-stream', `${pathname} ${code} (${Date.now() - started} ms)` + (refusal ? refusal.note : ''))
-            await frame({ type: 'error', code, message: error.message || 'Signin worker failure.', ...(refusal ? { refusal: refusal.code } : {}) })
+            // And of what the failure was (Qwen2API-byl): the proxy by its letter, and the browser's word of it.
+            const road = lineSaid(error, entry.proxy, entry.proxyLabel)
+            log('egress-stream', `${pathname} ${code} (${Date.now() - started} ms)` + (refusal ? refusal.note : '') +
+                (road ? ` — ${road}` : ''))
+            await frame({
+                type: 'error', code, message: said(error, entry.proxy) || 'Signin worker failure.',
+                ...(refusal ? { refusal: refusal.code } : {})
+            })
             res.end()
         } finally {
             req.socket.off('close', onGone)
@@ -952,23 +1022,30 @@ function createServer(overrides = {}) {
 
     const server = http.createServer((req, res) => {
         const started = Date.now()
-        handle(req, res)
+        // What the request said of its account's road (Qwen2API-byl): for the line of its failure.
+        const scope = {}
+        let failure = null
+        handle(req, res, scope)
             .catch(error => {
                 const code = error.code && STATUS_FOR_CODE[error.code] ? error.code : 'browser_error'
                 const status = STATUS_FOR_CODE[code] || 500
+                failure = { code, message: said(error, scope.proxy), said: lineSaid(error, scope.proxy, 'proxyLabel' in scope ? scope.proxyLabel : undefined) }
                 send(res, status, {
-                    code, message: error.message || 'Signin worker failure.',
+                    code, message: failure.message || 'Signin worker failure.',
                     ...(Number.isFinite(error.retryAfterMs) ? { retryAfterMs: Math.ceil(error.retryAfterMs) } : {})
                 })
             })
             .finally(() => {
                 if (req.url !== '/health') {
-                    log('request', `${req.method} ${req.url} -> ${res.statusCode} ${Date.now() - started}ms`)
+                    // Of a failure the line says what it was (Qwen2API-byl): the worker's code; the proxy by its
+                    // letter — never an address —, when the request named its account; and the browser's word of it.
+                    const tail = res.statusCode >= 400 ? ` — ${[failure?.code, failure?.said].filter(Boolean).join(', ')}` : ''
+                    log('request', `${req.method} ${req.url} -> ${res.statusCode} ${Date.now() - started}ms${tail}`)
                 }
             })
     })
 
-    async function handle(req, res) {
+    async function handle(req, res, scope = {}) {
         if (req.method === 'GET' && req.url === '/health') {
             // The headless mode is here to be checked after a flip, before the
             // first request that depends on it. So are the settings of
@@ -995,14 +1072,14 @@ function createServer(overrides = {}) {
         if ((req.method === 'POST' && req.url === '/session') || (req.method === 'POST' && req.url === '/renew')) {
             if (!authorized(req)) throw new WorkerError('unauthorized', 'Invalid worker token.')
             const body = await readJson(req, REQUEST_BODY_LIMIT)
-            return send(res, 200, req.url === '/session' ? await handleSession(body) : await handleRenew(body))
+            return send(res, 200, req.url === '/session' ? await handleSession(body, scope) : await handleRenew(body, scope))
         }
         if (req.method === 'POST' && req.url === '/egress') {
             if (!authorized(req)) throw new WorkerError('unauthorized', 'Invalid worker token.')
             const body = await readJson(req, EGRESS_BODY_LIMIT)
             // A relay answers for itself, as it goes; there is nothing left to send after it.
-            if (body.stream === true) return handleEgress(req, res, body)
-            return send(res, 200, await handleEgress(req, res, body))
+            if (body.stream === true) return handleEgress(req, res, body, scope)
+            return send(res, 200, await handleEgress(req, res, body, scope))
         }
         throw new WorkerError('invalid_request', 'Unknown route.')
     }

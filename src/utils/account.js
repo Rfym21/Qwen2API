@@ -1330,3 +1330,8 @@ process.on('SIGINT', () => {
 module.exports = accountManager
 // Said where code that must not load this module can find it once it is loaded.
 accountRegistry.manager = accountManager
+// The worker's lines name an account's proxy by its letter, as `v2-acc.sh state` does, and the letter is
+// counted by this list (proxy-label.js, Qwen2API-byl): said here, where the list is. Read at every call,
+// for the list changes — an account added, one removed. A client of another make — a test's stand puts one
+// in the cache — has nothing to be told.
+signinWorker.setAccountList?.(() => accountManager.getAllAccountKeys())

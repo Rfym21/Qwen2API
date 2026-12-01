@@ -140,17 +140,27 @@ async function typeHuman(locator, text) {
 /**
  * Full interactive sign-in: open /auth, switch to password login, submit
  * credentials, let the WAF captcha auto-pass, land on chat.qwen.ai/.
+ *
+ * `onStep(name, ms)` is told of each step of the flow as it is reached, and
+ * how long it took to get there from where the flow began (Qwen2API-byl): on
+ * 2026-12-01 every sign-in took 2,7 s longer than the day's before them, and
+ * the log could not say which step had grown. Nothing of the credentials is
+ * in what it is told.
  */
-async function signin(context, { email, password, chatOrigin = 'https://chat.qwen.ai', timeoutMs = 120000 }) {
+async function signin(context, { email, password, chatOrigin = 'https://chat.qwen.ai', timeoutMs = 120000, onStep = () => {} }) {
     const page = context.pages()[0] || await context.newPage()
+    const started = Date.now()
+    const step = name => onStep(name, Date.now() - started)
+    step('begun')
     const failure = await page.goto(`${chatOrigin}/auth`, { waitUntil: 'domcontentloaded', timeout: 30000 })
     if (!failure?.ok()) throw new BrowserSigninError('browser_error', `Auth form load returned HTTP ${failure?.status()}`)
+    step('/auth loaded')
 
     // Already signed in (persisted profile): the FE may redirect away from
     // /auth — or keep the URL while rendering the whole chat app (measured
     // live: no auth form at all on /auth). Decide by a still-valid token in
     // localStorage, never by the URL alone.
-    if (!page.url().includes('/auth')) return finish(page, context, chatOrigin)
+    if (!page.url().includes('/auth')) return finish(page, context, chatOrigin, step)
     try {
         await page.waitForFunction(() => {
             const token = localStorage.getItem('token')
@@ -160,7 +170,7 @@ async function signin(context, { email, password, chatOrigin = 'https://chat.qwe
                 return payload.exp * 1000 > Date.now() + 60000
             } catch { return false }
         }, null, { timeout: 8000 })
-        return finish(page, context, chatOrigin)
+        return finish(page, context, chatOrigin, step)
     } catch { /* signed out (or stale token): take the form flow below */ }
 
     // Wait for the React form to render before touching the mode toggle:
@@ -186,6 +196,7 @@ async function signin(context, { email, password, chatOrigin = 'https://chat.qwe
         }).first()
         if (await retryToggle.count()) await retryToggle.click({ timeout: 5000 }).catch(() => {})
     }
+    step('form ready')
 
     try {
         await typeHuman(await firstVisible(page, EMAIL_INPUT, 20000), email)
@@ -206,10 +217,12 @@ async function signin(context, { email, password, chatOrigin = 'https://chat.qwe
         }
     }
     await typeHuman(passwordField, password)
+    step('form filled')
     // Submit via the form's primary button when present (more reliable than Enter).
     const submit = page.locator('button:visible', { hasText: SUBMIT_TEXT }).first()
     if (await submit.count()) await submit.click({ timeout: 5000 }).catch(() => {})
     else await passwordField.press('Enter')
+    step('submitted')
 
     // Captcha auto-passes in a real context; just wait out the navigation.
     try {
@@ -221,12 +234,14 @@ async function signin(context, { email, password, chatOrigin = 'https://chat.qwe
         }
         throw new BrowserSigninError('captcha_stuck', 'Sign-in did not leave the auth page (captcha or form error).')
     }
-    return finish(page, context, chatOrigin)
+    step('left /auth')
+    return finish(page, context, chatOrigin, step)
 }
 
-async function finish(page, context, chatOrigin) {
+async function finish(page, context, chatOrigin, step = () => {}) {
     const token = await readStableToken(page)
     if (!token) throw new BrowserSigninError('signin_timeout', 'No token in localStorage after sign-in.')
+    step('token read')
     const exp = jwtExp(token)
     if (!exp) throw new BrowserSigninError('browser_error', 'The harvested token is not a JWT.')
     const origin = new URL(chatOrigin).origin

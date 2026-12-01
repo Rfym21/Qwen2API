@@ -16,7 +16,7 @@ function freshClient(env) {
     if (env[key] === undefined) delete process.env[key]
     else process.env[key] = env[key]
   }
-  for (const mod of ['../src/config', '../src/utils/proxy-helper', '../src/utils/v2-session-store', '../src/utils/signin-worker-client']) {
+  for (const mod of ['../src/config', '../src/utils/proxy-helper', '../src/utils/proxy-label', '../src/utils/v2-session-store', '../src/utils/signin-worker-client']) {
     delete require.cache[require.resolve(mod)]
   }
   return () => {
@@ -24,7 +24,7 @@ function freshClient(env) {
       if (saved[key] === undefined) delete process.env[key]
       else process.env[key] = saved[key]
     }
-    for (const mod of ['../src/config', '../src/utils/proxy-helper', '../src/utils/v2-session-store', '../src/utils/signin-worker-client']) {
+    for (const mod of ['../src/config', '../src/utils/proxy-helper', '../src/utils/proxy-label', '../src/utils/v2-session-store', '../src/utils/signin-worker-client']) {
       delete require.cache[require.resolve(mod)]
     }
   }
@@ -463,5 +463,121 @@ test('signin worker client takes the end and error events of a stream qwen.ai re
     }
   } finally {
     restore()
+  }
+})
+
+test('Qwen2API-byl: what the worker said of a failure is the error’s message — its first line, masked — and no stub', async t => {
+  // Until 2026-12-01 a stub stood here whatever the worker had said, and with it the browser's word
+  // of the failure (net::ERR_…) was lost on the way to the app's log.
+  const scripted = { message: 'boom' }
+  const server = http.createServer((req, res) => {
+    req.on('data', () => {})
+    req.on('end', () => reply(res, 502, { code: 'egress_failed', ...(scripted.message === null ? {} : { message: scripted.message }) }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const restore = freshClient({
+    API_KEY: 'offline',
+    V2_SESSION_MODE: 'browser',
+    QWEN_CHAT_PROXY_URL: 'https://chat.qwen.ai',
+    SIGNIN_WORKER_URL: `http://127.0.0.1:${server.address().port}`
+  })
+  try {
+    const client = require('../src/utils/signin-worker-client')
+    const said = async message => {
+      scripted.message = message
+      let caught
+      try { await client.egress('a@example.invalid', null, { url: '/api/v2/chats/new', body: '{}' }) } catch (error) { caught = error }
+      assert.equal(caught?.code, 'signin_upstream_error')
+      assert.equal(caught.workerCode, 'egress_failed')
+      return caught.message
+    }
+    // The browser's word of the failure, as the worker's own line ends with it.
+    const reset = 'In-page request failed (network_error: network error). — net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chats/new'
+    assert.equal(await said(reset), reset)
+    // A navigation's error: the first line, where its net::ERR_… stands — and none of the call log after.
+    assert.equal(await said('page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/\nCall log:\n  - navigating to "https://chat.qwen.ai/"'),
+      'page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/')
+    // Masked again on this side: an address, the credentials of a URL, a Bearer — to its last character that is no space, the
+    // bracket with it, as the worker's own mask takes it.
+    assert.equal(await said('browserType.launchPersistentContext: net::ERR_PROXY_CONNECTION_FAILED (asked of who@example.invalid through http://user:secret@p.invalid:8080/ as Bearer abc.def.ghi)'),
+      'browserType.launchPersistentContext: net::ERR_PROXY_CONNECTION_FAILED (asked of <address> through http://<credential>@p.invalid:8080/ as <credential>')
+    assert.equal(await said('a\u0000b\nline two'), 'a b')
+    assert.equal((await said('x'.repeat(400))).length, 160)
+    // Nothing said — no message, an empty one, one of another type: the stub stands.
+    for (const nothing of [null, '', '   ', 42]) assert.equal(await said(nothing), 'Signin worker rejected the request.')
+  } finally {
+    restore()
+  }
+})
+
+test('Qwen2API-byl: every call of an account says which proxy it is behind, by the letter `v2-acc.sh state` gives it', async t => {
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', () => {
+      requests.push({ url: req.url, body: JSON.parse(raw) })
+      if (req.url === '/egress') return reply(res, 200, {
+        status: 200, headers: {}, body: '{}', url: 'https://chat.qwen.ai/api/v2/models', redirected: false, cookies
+      })
+      reply(res, 200, { token: 'worker-token', expiresAt: 1893456000, cookies })
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const env = { API_KEY: 'offline', V2_SESSION_MODE: 'browser', QWEN_CHAT_PROXY_URL: 'https://chat.qwen.ai',
+    SIGNIN_WORKER_URL: `http://127.0.0.1:${server.address().port}` }
+  const accounts = [
+    { email: 'a@example.invalid', proxy: 'http://user:pw@p1.invalid:8080' },
+    { email: 'b@example.invalid', proxy: 'http://p1.invalid:8080' },
+    { email: 'c@example.invalid', proxy: 'http://p2.invalid:8080' },
+    { email: 'd@example.invalid', proxy: null },
+    { email: 'e@example.invalid', proxy: 'not a proxy' }
+  ]
+  const restore = freshClient(env)
+  try {
+    const client = require('../src/utils/signin-worker-client')
+    // Until account.js said where the accounts are read, nothing is said of any proxy: the payloads are as they were.
+    await client.renewSession('b@example.invalid', accounts[1])
+    assert.deepEqual(requests.at(-1).body, { email: 'b@example.invalid', proxy: 'http://p1.invalid:8080' })
+    client.setAccountList(() => accounts)
+    // The script's letters: A for the proxy of the first account — credentials do not make it another proxy —, B for the next met.
+    await client.renewSession('b@example.invalid', accounts[1])
+    assert.deepEqual(requests.at(-1).body, { email: 'b@example.invalid', proxy: 'http://p1.invalid:8080', proxyLabel: 'A' })
+    await client.acquireSession('c@example.invalid', 'pw123', accounts[2])
+    assert.deepEqual(requests.at(-1).body, { email: 'c@example.invalid', password: 'pw123', proxy: 'http://p2.invalid:8080', proxyLabel: 'B' })
+    await client.egress('d@example.invalid', accounts[3], { url: '/api/v2/models', method: 'GET' })
+    assert.deepEqual(requests.at(-1).body, {
+      email: 'd@example.invalid', url: '/api/v2/models', method: 'GET', headers: {}, timeoutMs: 30000, proxy: null, proxyLabel: 'direct'
+    })
+    // An address that is no proxy: nothing is said of it.
+    await client.egress('e@example.invalid', accounts[4], { url: '/api/v2/models', method: 'GET' })
+    assert.equal(Object.hasOwn(requests.at(-1).body, 'proxyLabel'), false)
+    // The streamed call too.
+    const relay = await client.egressStream('a@example.invalid', accounts[0], { url: '/api/v2/chat/completions', body: '{}' })
+    relay.close()
+    assert.equal(requests.at(-1).body.proxyLabel, 'A')
+    assert.equal(requests.at(-1).body.stream, true)
+    assert.equal(requests.at(-1).body.proxy, 'http://user:pw@p1.invalid:8080')
+    // A list that cannot be read costs no call: the call goes out, and says nothing.
+    client.setAccountList(() => { throw new Error('no list today') })
+    await client.renewSession('b@example.invalid', accounts[1])
+    assert.deepEqual(requests.at(-1).body, { email: 'b@example.invalid', proxy: 'http://p1.invalid:8080' })
+    // No address of any proxy was sent under the letter's name.
+    assert.equal(requests.some(request => /invalid:8080/.test(request.body.proxyLabel || '')), false)
+  } finally {
+    restore()
+  }
+  // An account without a proxy of its own behind the application's own (PROXY_URL): the script counts no letter for that
+  // proxy, so none is made up — the worker will say it was told nothing.
+  const global = freshClient({ ...env, PROXY_URL: 'http://global:8080' })
+  try {
+    const client = require('../src/utils/signin-worker-client')
+    client.setAccountList(() => accounts)
+    await client.renewSession('d@example.invalid', accounts[3])
+    assert.deepEqual(requests.at(-1).body, { email: 'd@example.invalid', proxy: 'http://global:8080' })
+  } finally {
+    global()
   }
 })

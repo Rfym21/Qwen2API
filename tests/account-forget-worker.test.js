@@ -224,7 +224,9 @@ test('a worker that does not answer is given up on after a bound; the account is
     const took = Date.now() - started
     assert.equal(removal, true)
     assert.ok(took >= 200, `the worker was given its time (${took} ms)`)
-    assert.ok(took < 4000, `and no more than its time (${took} ms)`)
+    // Not the client's whole default budget (35 s): under a load — the gate's control run after three attempts,
+    // 01.12 — the removal took 4,2 s, and the line is of the budget, not of the machine's load.
+    assert.ok(took < 9000, `and no more than its time (${took} ms)`)
     assert.deepEqual(accountManager.getAllAccountKeys().map(account => account.email), [retained.email])
     assert.equal(worker.requests.length, 1)
     assert.equal(lines.warn.length, 1)
