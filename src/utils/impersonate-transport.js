@@ -224,9 +224,13 @@ const exitCodeToNodeCode = (code, timedOut) => {
  * @param {object} [options.headers] - Full FE header set incl. Authorization/cookie
  * @param {number} [options.timeoutMs] - Whole-transfer budget (axios timeout parity)
  * @param {string|null} [options.proxyUrl] - Account/global proxy URL
+ * @param {AbortSignal|null} [options.signal] - Since Qwen2API-056: cancelled by it while curl waits for qwen.ai's head —
+ *   the send's signal (request.js#postChatRequest). curl is killed and the call rejects with ERR_CANCELED, axios's own
+ *   word for a cancellation; a signal already aborted starts nothing. Once the answer is the caller's, its stream's
+ *   closing is what ends curl, as before.
  * @returns {Promise<{status:number, statusText:string, headers:object, data:Readable}>}
  */
-const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 * 1000, proxyUrl = null } = {}) =>
+const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 * 1000, proxyUrl = null, signal = null } = {}) =>
     new Promise((resolve, reject) => {
         const binary = resolveImpersonateBinary()
         if (!binary) {
@@ -236,6 +240,12 @@ const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 *
         const secrets = secretHeaderValues(headers)
         if (proxyUrl) secrets.push(proxyUrl)
         const argv = buildImpersonateArgv({ url, headers, maxTimeSeconds: Math.ceil(timeoutMs / 1000), proxyUrl })
+        // Since Qwen2API-056 (2026-12-01): a client already gone is not sent for.
+        const cancelled = () => transportError('ERR_CANCELED', 'the client went away: the call was cancelled', secrets)
+        if (signal?.aborted) {
+            reject(cancelled())
+            return
+        }
 
         let child
         try {
@@ -273,14 +283,24 @@ const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 *
             if (settled) return
             settled = true
             clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
             reject(error)
         }
         const finishResolve = (response) => {
             if (settled) return
             settled = true
             clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
             resolve(response)
         }
+        // Since Qwen2API-056 (2026-12-01): the client's leaving while curl waits for qwen.ai's head. Once the answer is the caller's
+        // the listener is gone: its stream's closing ends curl, as before (below).
+        const onAbort = () => {
+            if (settled) return
+            child.kill('SIGKILL')
+            finishReject(cancelled())
+        }
+        signal?.addEventListener('abort', onAbort)
 
         // EPIPE on stdin means curl died before reading the body; the close
         // path reports the real cause, this only keeps the process from crashing.
@@ -396,6 +416,9 @@ const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 *
  * @param {string} url
  * @param {object} payload
  * @param {object} requestConfig - axios-style config (headers, timeout, agents)
+ * @param {AbortSignal|null} [requestConfig.signal] - Since Qwen2API-056: the send's signal (request.js#postChatRequest). A client
+ *   that goes away while qwen.ai's head is waited for cancels the call on every transport: axios takes it from here, as it
+ *   always has; the egress and the impersonating transport read it off the config.
  * @param {object} [options]
  * @param {string|null} [options.proxyUrl] - Proxy for the impersonate path; the
  *   axios path takes it from requestConfig agents instead.
@@ -404,12 +427,15 @@ const impersonatePostJson = (url, payload, { headers = {}, timeoutMs = 10 * 60 *
  */
 const postCompletions = async (url, payload, requestConfig, { proxyUrl = null, account = null } = {}) => {
     const mode = config.completionsTransport
+    const signal = requestConfig?.signal ?? null
     if (mode === 'browser') {
         // Taken here, not at the top: the egress carries the session store in,
         // which the other transports have no use for.
         const browserEgress = require('./browser-egress.js')
         return browserEgress.postCompletions({
-            url, body: JSON.stringify(payload ?? {}), account, timeoutMs: requestConfig?.timeout
+            url, body: JSON.stringify(payload ?? {}), account, timeoutMs: requestConfig?.timeout,
+            // Named only when there is one: a caller that brings none is read as before.
+            ...(signal ? { signal } : {})
         })
     }
     if (mode === 'axios') return axios.post(url, payload, requestConfig)
@@ -433,7 +459,8 @@ const postCompletions = async (url, payload, requestConfig, { proxyUrl = null, a
     return impersonatePostJson(url, payload, {
         headers: requestConfig?.headers || {},
         timeoutMs: requestConfig?.timeout || 10 * 60 * 1000,
-        proxyUrl
+        proxyUrl,
+        signal
     })
 }
 

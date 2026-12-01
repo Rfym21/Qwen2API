@@ -251,11 +251,74 @@ const sleepWhileClientStays = (ms, client) => new Promise((resolve, reject) => {
   }
 })
 
+/**
+ * The client's leaving as an AbortSignal — for one send of a request: the two
+ * calls a send makes while nobody reads their answer yet, chats/new and
+ * completions up to its head (Qwen2API-056; on prod, on 29.11, a page went on
+ * waiting for qwen.ai's head for 120–170 s after its client was gone — busy all
+ * the while, on an answer nobody would read). The read of an answer is
+ * `consumeWhileClientStays`'s; until it began nothing ended a call.
+ *
+ * What the signal does is the road's: axios and the impersonating transport
+ * cancel their request on it; the egress ends its wait at once, and hangs up on
+ * the worker's relay as soon as there is one to hang up on — which, for a
+ * completions call, is when qwen.ai has answered its head, the moment the worker
+ * answers the app at all: until then the page waits as it did. What the send
+ * reads of the signal is one thing — a call that ended with it aborted is over
+ * whatever ended it, and goes out as ClientGoneError: the client is gone,
+ * nothing failed, as the end of a read is.
+ *
+ * The signal lives as long as the send. From the answer's head on the answer is
+ * the reader's, and `release` parts the signal from the client: what the reader
+ * closes for the client, it has always closed by itself.
+ *
+ * @param {object|null} client - What watchClient(req) returns; a send without
+ *   one gets a signal nothing aborts
+ * @returns {{signal: AbortSignal, release: () => void}}
+ */
+const signalForTheSend = (client) => {
+  const controller = new AbortController()
+  const unsubscribe = client ? client.onGone(() => controller.abort()) : nothing
+  return { signal: controller.signal, release: unsubscribe }
+}
+
+/**
+ * `start()`, for as long as the client stays: a client that goes away while the
+ * call is out ends the wait at once with ClientGoneError — and the call is not
+ * even started for a client already gone. For a call that cannot be cancelled
+ * from here, a whole-answer call of the worker's (out on the page until qwen.ai
+ * answers); one that takes the signal itself has no need of this. The call goes
+ * on where it cannot be stopped, and its answer is still worth something —
+ * `keep` is given it as it comes.
+ * @param {() => Promise<*>} start - The call
+ * @param {AbortSignal|null} signal
+ * @param {(value: *) => void} [keep] - What an answer that comes late is still good for
+ * @returns {Promise<*>}
+ * @throws {ClientGoneError} the client went away while the call was out
+ */
+const awaitWhileClientStays = async (start, signal, keep = null) => {
+  if (!signal) return start()
+  if (signal.aborted) throw new ClientGoneError()
+  const pending = Promise.resolve().then(start)
+  let onAbort
+  const leaving = new Promise((_, reject) => { onAbort = () => reject(new ClientGoneError()) })
+  signal.addEventListener('abort', onAbort)
+  try {
+    return await Promise.race([pending, leaving])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    // Lost to the client's leaving. The race has the call's rejection already; the answer, when it comes, is kept.
+    if (signal.aborted) pending.then(keep || nothing, nothing)
+  }
+}
+
 module.exports = {
-  ClientGoneError,
-  isClientGone,
-  watchClient,
-  consumeWhileClientStays,
-  assertClientStays,
-  sleepWhileClientStays
+    ClientGoneError,
+    isClientGone,
+    watchClient,
+    consumeWhileClientStays,
+    assertClientStays,
+    sleepWhileClientStays,
+    signalForTheSend,
+    awaitWhileClientStays
 }

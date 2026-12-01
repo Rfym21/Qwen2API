@@ -10,8 +10,9 @@ const browserEgress = require('./browser-egress.js')
 const { generateUUID, jitter } = require('./tools.js')
 const { uploadAgentContextFile, buildChatFileDescriptor } = require('./upload.js')
 // The client of the request, on its way out, ends what precedes the completions call too —
-// the chat's creation and the attachment of a context (Qwen2API-4l1).
-const { assertClientStays, isClientGone } = require('./client-gone')
+// the chat's creation and the attachment of a context (Qwen2API-4l1) —, and, since Qwen2API-056, the calls of
+// the send themselves while their answer is nobody's yet: the send's signal (client-gone.js#signalForTheSend).
+const { assertClientStays, isClientGone, ClientGoneError, signalForTheSend } = require('./client-gone')
 const { buildRequestHeaders } = require('./header-profile')
 const lab = require('./v2-lab-sessions')
 const sessionPersistence = require('./v2-session-persistence')
@@ -737,8 +738,14 @@ const sendChatRequest = async (body, options = {}) => {
 
     // La clave de egress debe usar la cuenta elegida; la sonda queda ligada a su respuesta.
     const breakerContext = assertChatChallengeBreakerClosed(currentAccount)
+    // Since Qwen2API-056 (2026-12-01): the send's signal — the client's leaving, for the two calls the send makes while nobody reads their
+    // answer yet: chats/new, and completions up to its head (utils/client-gone.js#signalForTheSend). A client that goes away meanwhile ends
+    // the send at once, with ClientGoneError, and the call where its road can cancel it; before, the call went on to qwen.ai's answer — on
+    // prod a page stayed busy for 120–170 s after its client was gone. The send over, the answer is the reader's, which closes it for the
+    // client as it always did (consumeWhileClientStays): the signal is parted from the client then.
+    const send = signalForTheSend(options.client || null)
     try {
-        const result = await postChatRequest(body, options, currentAccount, currentToken, breakerContext)
+        const result = await postChatRequest(body, { ...options, signal: send.signal }, currentAccount, currentToken, breakerContext)
         if (!result.status) releaseChatProbe(breakerContext)
         return result
     } catch (error) {
@@ -758,6 +765,8 @@ const sendChatRequest = async (body, options = {}) => {
             refusedSessionAccounts.set(error, currentAccount.email)
         }
         throw error
+    } finally {
+        send.release()
     }
 }
 
@@ -798,6 +807,11 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
         responseType: 'stream', // Always use streaming (upstream doesn't support stream=false)
         timeout: 10 * 60 * 1000, // Max/thinking models may exceed 60s before answer
     }
+    // Since Qwen2API-056 (2026-12-01): the send's signal (sendChatRequest), in axios's own word for it — the other two transports read
+    // it off the config too (impersonate-transport.js#postCompletions): the call is cancelled by the client's leaving while qwen.ai's
+    // head is waited for, as the direct chats/new above is cancelled on its own config.
+    const signal = options.signal || null
+    if (signal) requestConfig.signal = signal
 
     if (!lab.authOrigin) applyProxyToAxiosConfig(requestConfig, currentAccount);
 
@@ -806,7 +820,7 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
     assertClientStays(client)
 
     const chatType = body.chat_type || body.messages?.[0]?.chat_type || 't2t'
-    const chat_id = options.chatId || await generateChatID(currentToken, body.model, currentAccount, chatType)
+    const chat_id = options.chatId || await generateChatID(currentToken, body.model, currentAccount, chatType, { signal })
     if (!chat_id) {
         return {
             status: false,
@@ -920,6 +934,9 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
             break
         } catch (error) {
             sessionPersistence.readSetCookies(currentAccount?.email, error.response?.headers, url)
+            // Since Qwen2API-056 (2026-12-01): the client went away while the call was out, and the send's signal ended it — whatever the
+            // transport says of it (a cancellation, a relay hung up on), nothing failed and nobody is left to answer.
+            if (signal?.aborted) throw new ClientGoneError()
             if (isWafChallengeError(error)) throw error
             lastError = error
             if (isRetryableNetworkError(error) && attempt < totalAttempts) {
@@ -1021,9 +1038,13 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
  * @param {string} currentToken
  * @param {string} model
  * @param {Object} [account] - 当前账户对象（用于解析账号级代理）
+ * @param {Object} [options]
+ * @param {AbortSignal|null} [options.signal] - Since Qwen2API-056: the send's signal (sendChatRequest). The client going away while
+ *   the call is out cancels it — on axios by the signal, on the egress by ending the wait (browser-egress.js#postChat) —, and
+ *   the call ends in ClientGoneError, whatever the transport says of it: nothing failed, and nobody is left to answer.
  * @returns {Promise<string>} Chat ID; failures throw a sanitized ChatCreationError
  */
-const generateChatID = async (currentToken, model, account, chatType = 't2t') => {
+const generateChatID = async (currentToken, model, account, chatType = 't2t', { signal = null } = {}) => {
     try {
         const chatBaseUrl = getChatBaseUrl()
         const url = `${chatBaseUrl}/api/v2/chats/new`
@@ -1038,7 +1059,7 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
         }
         // From inside the account's resident page, with recovery (Qwen2API-3ue.2):
         // the worker's answer is classified exactly like the direct one below.
-        if (browserEgress.enabled()) return await browserEgress.createChat({ account, url, body })
+        if (browserEgress.enabled()) return await browserEgress.createChat({ account, url, body, signal })
 
         // Antidetect: per-account fingerprint headers replace static block
         const ssxmod = getSsxmodForAccount(account)
@@ -1057,6 +1078,8 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
         const requestConfig = {
             headers
         }
+        // Since Qwen2API-056: cancelled by the client's leaving, as the completions call is (postChatRequest).
+        if (signal) requestConfig.signal = signal
 
         // Same shape as the completions site: the v2 session store merges its
         // jar when a v2 mode is active (lab pins proxy:false; browser keeps the
@@ -1071,6 +1094,9 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
         return assertChatCreationResponse(response_data.data)
 
     } catch (error) {
+        // Since Qwen2API-056 (2026-12-01): the client went away while the call was out — the send's signal ended it. Not a refusal of
+        // anything: the category is not read, no line is written, and the caller lets it out as it lets out a read the client ended.
+        if (signal?.aborted || isClientGone(error)) throw new ClientGoneError()
         // A rejected direct call rotated cookies as well.
         if (error.response) sessionPersistence.readSetCookies(account?.email, error.response.headers, error.response.config?.url)
         let failure = error
