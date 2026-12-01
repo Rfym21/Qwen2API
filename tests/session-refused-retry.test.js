@@ -416,24 +416,33 @@ describe('through the controllers: the client gets the answer of another account
 describe('through the real request module, on the road of the pages: a refusal the recovery did not mend, and the account passed over by name', () => {
     const first = accountOf(FIRST)
     const second = accountOf(SECOND)
+    const third = accountOf(THIRD)
     /**
-     * qwen as the worker's pages answer it: chats/new refused — in the body of a 200 — for `refusing`, whatever recovery
-     * is made (a reload gives a session, and the call is refused again); accepted for any other account. Completions come
-     * from axios (COMPLETIONS_TRANSPORT=axios): the answer `frames`.
+     * qwen as the worker's pages answer it: chats/new refused — in the body of a 200 — for `refusing` (an address, or
+     * several), whatever recovery is made (a reload gives a session, and the call is refused again); accepted for any
+     * other account. Completions come from axios (COMPLETIONS_TRANSPORT=axios): what `completions` returns for the
+     * call's number — the answer's chunks, or a function that makes its stream (a transport that broke before its
+     * first byte, tests/daily-limit-retry.test.js).
      */
-    const qwenRefusing = (refusing, t, frames = answer('pong')) => {
+    const qwenRefusing = (refusing, t, completions = () => answer('pong')) => {
+        const refusingAll = (Array.isArray(refusing) ? refusing : [refusing])
         const chatsNewOn = []
         workerStub.exports.egress = async (email, account, { url, body }) => {
             if (!String(url).endsWith('/chats/new')) throw new Error(`offline test: no egress call to ${url} is scripted`)
             chatsNewOn.push(email)
-            const data = email === refusing
+            const data = refusingAll.includes(email)
                 ? { success: false, code: 'unauthorized' }
                 : { success: true, data: { id: `chat-${chatsNewOn.length}` } }
             return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data), url, redirected: false, cookies: [] }
         }
         t.after(() => { workerStub.exports.egress = () => notHere('egress') })
         const originalPost = axios.post
-        axios.post = async () => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, data: streamOf(frames) })
+        let completionsCalls = 0
+        axios.post = async () => {
+            completionsCalls += 1
+            const what = completions(completionsCalls)
+            return { status: 200, headers: { 'content-type': 'text/event-stream' }, data: typeof what === 'function' ? what() : streamOf(what) }
+        }
         t.after(() => { axios.post = originalPost })
         return chatsNewOn
     }
@@ -509,6 +518,128 @@ describe('through the real request module, on the road of the pages: a refusal t
             'info REQUEST 非流式整体重试成功 (原因: session_refused, 1 switch)'
         ])
     })
+
+    // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the sends a handler makes on its own — the Anthropic stream's failover of a break
+    // and its switch for the notice, the agent runtime's failover, the empty-output compensation of chat.js — take an account themselves,
+    // and the rotator hands back the least recently used one: the account that refused a moment ago, once the whole retry switched away
+    // from it. Asked again, it refused again, and the client got the 502 the retry had just spared it. The retry names the accounts
+    // (refusedSessions), and each of those sends passes them over with the account it switches from. What the manager was asked, send by
+    // send: the retry's own (the account that refused), then the handler's — that account and the one it switches from.
+    const SWITCHED_ASKED = [[], [first.email], [second.email, first.email]]
+    const brokenStream = () => {
+        async function* gen() {
+            yield* []
+            throw Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+        }
+        const stream = gen()
+        stream.on = () => stream
+        return stream
+    }
+    const frame = payload => `data: ${JSON.stringify(payload)}\n\n`
+    const NOTICE = "You've reached today's Qwen3.8-Max limit. Upgrade your membership or switch to another model above to continue."
+    const notice = () => [
+        frame({ choices: [{ delta: { phase: 'answer', content: NOTICE, status: null }, finish_reason: null }] }),
+        frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        'data: [DONE]\n\n'
+    ]
+    // Reasoning and nothing else: an answer the handler of chat.js compensates with one more send.
+    const reasoningOnly = () => [
+        frame({ choices: [{ delta: { phase: 'think', content: 'hm' }, finish_reason: null }] }),
+        frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        'data: [DONE]\n\n'
+    ]
+    // A turn the agent gate accepts.
+    const agentAnswer = () => answer('<agent_final>OK</agent_final>')
+    // The escalation's sign-in of a refused account runs in the background: the manager and the lines are read once it is over.
+    const afterRenewals = async (...emails) => {
+        for (const email of emails) {
+            if (sessionPersistence.renewals.has(email)) await within(sessionPersistence.renewals.get(email), 5000, 'the escalation’s renewal')
+        }
+    }
+
+    it('refusedSessions: the accounts that refused, in the order they did — and a copy each time', async t => {
+        accountManager.accountTokens = [first, second, third]
+        rotator().setAccounts(accountManager.accountTokens)
+        withSessions(first, second, third)
+        qwenRefusing([first.email, second.email], t)
+        const retry = createWholeAnswerRetry()
+        retry.refusedSessions().push('nobody@example.invalid')
+        assert.deepEqual(retry.refusedSessions(), [], 'nothing refused yet — and a copy: what a handler does with it does not touch the list')
+        const delivered = await retry.run({
+            send: excluded => realSendChatRequest({ model: MAX, max_tokens: 64, messages: MESSAGES }, { excludeEmails: excluded }),
+            answer: async () => true,
+            refused: () => assert.fail('not refused')
+        })
+        await afterRenewals(first.email, second.email)
+        const seen = JSON.stringify({ delivered, lines: lines() }, null, 1)
+        assert.equal(delivered, true, seen.slice(0, 2500))
+        assert.deepEqual(retry.refusedSessions(), [first.email, second.email], seen.slice(0, 2500))
+        retry.refusedSessions().push('nobody@example.invalid')
+        assert.deepEqual(retry.refusedSessions(), [first.email, second.email], 'a copy')
+    })
+
+    it('the Anthropic stream: the failover of a break passes the account that refused over too — the third answers, and the refusal is not the client’s', async t => {
+        withSessions(first, second, third)
+        // The second account's answer breaks before a byte of it: the stream's failover, its one.
+        const chatsNewOn = qwenRefusing(first.email, t, call => (call === 1 ? brokenStream : answer('pong')))
+        const asked = askedOfTheManager(t)
+        const res = resOf(true)
+        await askAnthropic(res, { stream: true })
+        await afterRenewals(first.email)
+        const seen = JSON.stringify({ status: res.statusCode, head: String(res.output || '').slice(0, 600), chatsNewOn, asked, lines: lines() }, null, 1)
+        assert.equal(anthropicText(res.output), 'pong', seen.slice(0, 2500))
+        assert.doesNotMatch(res.output, /"type":"error"/, seen.slice(0, 2500))
+        // chats/new: refused, refused again after the reload; made on the second, whose answer broke; made on the third.
+        assert.deepEqual(chatsNewOn, [first.email, first.email, second.email, third.email], seen)
+        assert.deepEqual(asked, SWITCHED_ASKED, seen)
+    })
+
+    it('the Anthropic stream: the switch for the daily-limit notice passes the account that refused over too', async t => {
+        withSessions(first, second, third)
+        // The second account's answer is the notice: the stream switches to another account for the model.
+        const chatsNewOn = qwenRefusing(first.email, t, call => (call === 1 ? notice() : answer('pong')))
+        const asked = askedOfTheManager(t)
+        const res = resOf(true)
+        await askAnthropic(res, { stream: true })
+        await afterRenewals(first.email)
+        const seen = JSON.stringify({ status: res.statusCode, head: String(res.output || '').slice(0, 600), chatsNewOn, asked, lines: lines() }, null, 1)
+        assert.equal(anthropicText(res.output), 'pong', seen.slice(0, 2500))
+        assert.doesNotMatch(res.output, /"type":"error"/, seen.slice(0, 2500))
+        assert.deepEqual(chatsNewOn, [first.email, first.email, second.email, third.email], seen)
+        assert.deepEqual(asked, SWITCHED_ASKED, seen)
+    })
+
+    it('the agent runtime’s failover: the account that refused is passed over too', async t => {
+        withSessions(first, second, third)
+        // The second account's turn is the notice: the runtime switches to another account for the model.
+        const chatsNewOn = qwenRefusing(first.email, t, call => (call === 1 ? notice() : agentAnswer()))
+        const asked = askedOfTheManager(t)
+        const res = resOf(true)
+        await askOpenAI(res, { stream: true, request: { has_tools: true, allowed_tool_names: ['get_time'], tool_choice: 'auto' } })
+        await afterRenewals(first.email)
+        const seen = JSON.stringify({ status: res.statusCode, head: String(res.output || '').slice(0, 600), chatsNewOn, asked, lines: lines() }, null, 1)
+        assert.match(res.output, /OK/, seen.slice(0, 2500))
+        assert.doesNotMatch(res.output, /You've reached/, seen.slice(0, 2500))
+        assert.deepEqual(chatsNewOn, [first.email, first.email, second.email, third.email], seen)
+        assert.deepEqual(asked, SWITCHED_ASKED, seen)
+    })
+
+    for (const stream of [false, true]) {
+        it(`the empty-output compensation of chat.js, ${stream ? 'with' : 'without'} a stream: the resend passes the account that refused over too`, async t => {
+            withSessions(first, second, third)
+            // The second account's answer is reasoning and nothing else: the handler asks once more.
+            const chatsNewOn = qwenRefusing(first.email, t, call => (call === 1 ? reasoningOnly() : answer('pong')))
+            const asked = askedOfTheManager(t)
+            const res = resOf(stream)
+            await askOpenAI(res, { stream })
+            await afterRenewals(first.email)
+            const seen = JSON.stringify({ status: res.statusCode, body: res.body, head: String(res.output || '').slice(0, 600), chatsNewOn, asked, lines: lines() }, null, 1)
+            assert.equal(openaiText(res.output) || res.body?.choices?.[0]?.message?.content, 'pong', seen.slice(0, 2500))
+            assert.deepEqual(chatsNewOn, [first.email, first.email, second.email, third.email], seen)
+            // The compensation names no account of its own: only the one that refused is passed over.
+            assert.deepEqual(asked, [[], [first.email], [first.email]], seen)
+        })
+    }
 
     it('one account: it is not asked a third time — the switch cannot start, and the client gets the refusal as it was', async t => {
         accountManager.accountTokens = [first]

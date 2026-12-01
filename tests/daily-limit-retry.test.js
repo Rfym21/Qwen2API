@@ -1365,6 +1365,31 @@ describe('Qwen2API-jy9: the notice is switched while another account is left for
     assert.deepEqual(sends[2].excluded, [SECOND.email], 'the break: away from the account that broke')
   })
 
+  // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the stream's own sends — the switch for the notice, the failover of a break — take an
+  // account themselves, and the rotator hands back the least recently used one: the account whose session refused this request a moment
+  // ago, once the whole retry switched away from it (Qwen2API-27f). Asked again, it refused again — the 502 the retry had just spared the
+  // client. So the retry's list is merged into what each send passes over. Where the list is filled — through the real request module —
+  // is tests/session-refused-retry.test.js.
+  it('/v1/messages stream: both sends pass over the accounts whose session refused the request, besides the one each switches from', async () => {
+    for (const [round, first] of [['the notice', notice()], ['a break', null]]) {
+      const excluded = []
+      const res = streamRes()
+      await handleAnthropicStream(res, {
+        message_id: 'msg_refused', model: PLUS, hasTools: false, historyToolCalls: [], allowedToolNames: [],
+        toolSchemas: null, requestBody: { model: PLUS, messages: MESSAGES }, currentAccount: FIRST,
+        accountPinned: false, upstreamOptions: {}, client: null,
+        // The request's retry: an account that refused the session is on its list, and the notice has a switch.
+        wholeAnswerRetry: { refusedSessions: () => [THIRD.email], takeNoticeSwitch: () => true },
+        sendRequest: async (body, options) => {
+          excluded.push(options.excludeEmails)
+          return { status: true, response: streamOf(answer('pong')), currentAccount: SECOND }
+        }
+      }, first ? streamOf(first) : brokenStream())
+      assert.equal(anthropicText(res.output), 'pong', round)
+      assert.deepEqual(excluded, [[FIRST.email, THIRD.email]], `${round}: away from the account it switches from, and from the one that refused`)
+    }
+  })
+
   it('/v1/messages stream: a break, then the notice on the account that took over — switched all the same, and the third answers', async () => {
     // The other way round: the break used its one failover, and that is no reason to leave the notice unswitched.
     plan([], notice(), answer('pong'))

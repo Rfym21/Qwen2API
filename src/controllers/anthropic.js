@@ -1263,6 +1263,11 @@ const logEgressInterruption = (kind, error, account, { emittedBlocks, action }) 
  * @param {string|Object} ctx.toolChoice - 内部 tool_choice
  * @param {Object} ctx.requestBody - 内部请求体（用于重试）
  * @param {object} [ctx.client] - 该请求客户端的离开信号（utils/client-gone.js#watchClient）
+ * @param {boolean} [ctx.accountPinned] - The request can be served by the account it began on and no other — its
+ *   pictures were uploaded from that account's page (Qwen2API-fjk). Neither of the stream's two switches is made
+ *   for it: the error goes out as it is (Qwen2API-0mj for the notice, Qwen2API-m2o for the failover of a break).
+ * @param {object} [ctx.wholeAnswerRetry] - The request's retry (utils/whole-answer-retry.js): asked whether the
+ *   notice has a switch left, and for the accounts whose session refused this request so far
  * @returns {Promise<boolean>} 答案的流交付到结尾时为 true；处理器自己回答了失败时非 true
  *   （utils/whole-answer-retry.js 以此区分「交付」与「答了失败」）
  */
@@ -1763,6 +1768,14 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   // holds the count for the request, its clock started with the request; a caller that brings none — the
   // handler asked on its own — gets one here, counted from the handler's start.
   const takeNoticeSwitch = ctx.wholeAnswerRetry?.takeNoticeSwitch || createWholeAnswerRetry({ client }).takeNoticeSwitch;
+  // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the accounts whose session refused this request so far — the
+  // request's retry knows them (utils/whole-answer-retry.js#refusedSessions), a handler asked on its own none. Both
+  // switches below take an account themselves, and the rotator's choice is the least recently used: the one that
+  // refused a moment ago, once the whole retry switched away from it. Asked again, it refused again — the 502 the
+  // retry had just spared the client. So they are passed over, as the retry's own send passes them over.
+  const refusedSessions = () => ctx.wholeAnswerRetry?.refusedSessions?.() || [];
+  // The accounts a switch is not to take: the one it switches away from, and those.
+  const passOver = failedEmail => [...new Set([failedEmail, ...refusedSessions()].filter(Boolean))];
 
   for (;;) {
     startAttempt();
@@ -1782,11 +1795,16 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       if (isClientGone(e)) throw e;
       const kind = classifyMidStreamFailure(e);
       const emittedBlocks = blockIndex + 1;
+      // Since Qwen2API-m2o (2026-12-01): not for a request bound to the account of its upload. The resend below
+      // names no account — the rotator takes one —, and no other account can serve a request whose pictures went up
+      // from another's page (Qwen2API-fjk): the client would get an answer that saw none of them. The failure is
+      // the handler's to answer, as it was, as the switch for the notice answers its own (Qwen2API-0mj).
       const canFailover = kind !== null
         && emittedBlocks === 0
         && failoverRetries < MID_STREAM_FAILOVER_MAX_RETRIES
         && !res.writableEnded && !res.destroyed
-        && !client?.gone();
+        && !client?.gone()
+        && !ctx.accountPinned;
       if (kind) {
         logEgressInterruption(kind, e, ctx.currentAccount, {
           emittedBlocks,
@@ -1816,7 +1834,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
         await withPing(async () => {
           retryResp = await sendRequest(requestBody, {
             ...upstreamOptions,
-            excludeEmails: failedEmail ? [failedEmail] : []
+            excludeEmails: passOver(failedEmail)
           });
         });
       } catch (retryError) {
@@ -1864,7 +1882,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
         await withPing(async () => {
           retryResp = await sendRequest(requestBody, {
             ...upstreamOptions,
-            excludeEmails: failedEmail ? [failedEmail] : []
+            excludeEmails: passOver(failedEmail)
           });
         });
       } catch (retryError) {

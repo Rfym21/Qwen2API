@@ -851,8 +851,13 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
 
       // Since Qwen2API-0mj (2026-11-30): taken for the request's model — an account whose quota mark is
       // for another model is a healthy replacement for this request.
-      const replacementAccount = require('./account.js').getAccount([...attemptedAccounts], upstreamModelOf(replayBody))
-      if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) {
+      // Since Qwen2API-jjw (2026-12-01): the accounts whose session refused this request so far are passed over too
+      // (utils/whole-answer-retry.js#refusedSessions). The rotator's choice is the least recently used account —
+      // the one that refused a moment ago, once the whole retry switched the request away from it: taken back, it
+      // would refuse again, and the client would get the 502 the retry had just spared it.
+      const refusedSessions = options.wholeAnswerRetry?.refusedSessions?.() || []
+      const replacementAccount = require('./account.js').getAccount([...new Set([...attemptedAccounts, ...refusedSessions])], upstreamModelOf(replayBody))
+      if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email) || refusedSessions.includes(replacementAccount.email)) {
         // Since Qwen2API-jy9 (2026-11-30): nobody left to switch to. Every account out of the model is said with
         // the wait of its soonest mark, as the request module says it when it refuses a request for want of an
         // account (utils/upstream-error.js#withQuotaWait); with an account still unmarked — passed over for
