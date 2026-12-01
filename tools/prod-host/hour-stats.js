@@ -159,6 +159,21 @@ const refusedSessionWhole = retryW.filter(x => /整体重试 \(原因: session_r
 const refusedSessionWholeOk = retryI.filter(x => /整体重试成功 \(原因: session_refused(?:, \d+ switch(?:es?)?)?\)$/.test(x.l));
 console.log('refused session: accounts put out of rotation ' + refusedSessionMarked.length + ' | asked again on another account: begun ' + refusedSessionWhole.length + ' (a switch each), delivered ' + refusedSessionWholeOk.length + ')');
 console.log('  put out at: ' + times(refusedSessionMarked));
+// Since Qwen2API-zps (2026-12-01), the lines are the counter's (tools/egress-log-watch.js): the chats/new road the
+// whole retry can take — the worker's refusal of the call by the one code a chats_new_timeout retry follows, and
+// the request asked again for it —; the switch that had nowhere to start, its three lines in one run —; and the
+// retry the request had but was not made, its client gone while the attempt was out (PR #91). Anchored at the end,
+// as the refused session's are: the app's line carries the logger's prefix before the message.
+const chatsNewWorker = A.filter(x => /chats\/new через signin-worker не прошёл \(egress_timeout\)/.test(x.l));
+const chatsNewRetry = retryW.filter(x => /整体重试 \(原因: chats_new_timeout\)$/.test(x.l));
+const chatsNewRetryOk = retryI.filter(x => /整体重试成功 \(原因: chats_new_timeout\)$/.test(x.l));
+console.log('chats/new road: the worker could not carry ' + chatsNewWorker.length + ' | asked again for it: begun ' + chatsNewRetry.length + ', delivered ' + chatsNewRetryOk.length);
+const nowhereExcluded = A.filter(x => /没有未排除且可用的账户，停止重试$/.test(x.l));
+const nowhereTokens = A.filter(x => /所有账户令牌都不可用$/.test(x.l));
+const nowhereToken = A.filter(x => /无法获取有效的访问令牌$/.test(x.l));
+console.log('switch nowhere (a pass-over emptied the pool): excluded ' + nowhereExcluded.length + ' | no tokens ' + nowhereTokens.length + ' | no token to send on ' + nowhereToken.length);
+const clientLeft = A.filter(x => /整体重试不需要 \(原因: client_left\)$/.test(x.l));
+console.log('retries not made, the client gone while the attempt was out (client_left): ' + clientLeft.length);
 const errs = A.filter(x => /\[ERROR\]/.test(x.l));
 const warns = A.filter(x => /\[WARN\]/.test(x.l));
 console.log('ERROR lines: ' + errs.length + ' | WARN lines: ' + warns.length);

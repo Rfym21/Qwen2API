@@ -57,7 +57,7 @@ case "$MODE" in
     ;;
   window) # <since ISO> [n worker] [n app]
     SINCE=${2:?since ISO}
-    echo "=== worker log since $SINCE"; docker logs --since "$SINCE" "$W" 2>&1 | mask | grep -a -E 'resident-|page-load|egress|renew|session|forget|token-refresh|error|Error|request POST' | tail -n "${3:-80}"
+    echo "=== worker log since $SINCE"; docker logs --since "$SINCE" "$W" 2>&1 | mask | grep -a -E 'resident-|page-load|egress|renew|session|forget|token-refresh|signin-step|error|Error|request POST' | tail -n "${3:-80}"
     echo "=== app log since $SINCE"; docker logs --since "$SINCE" "$Q" 2>&1 | mask | grep -a -E 'UPLOAD|PARSER|REQUEST|CHAT\]|ERROR|WARN|V2SESSION|signin-worker|usage source|文件|附件|OSS|STS|parse|Agent|ACCOUNT|TOKEN' | tail -n "${4:-80}"
     ;;
   retry) # [since ISO]

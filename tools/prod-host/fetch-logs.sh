@@ -35,6 +35,10 @@
 # 4 — ssh failed; 5 — scp failed; 6 — a log without one line of its own side's
 # (was the container found on the host?); 7 — the logs are here, but the directory on
 # the host was not removed — the output says why.
+# Since Qwen2API-zps (2026-12-01) the counter's own fall keeps the directory too: its
+# code of its own is 3 (a verdict is 0, 1 or 2), and while it has not passed, the raw
+# pair on the host is wanted for the next run — a verdict of LOOK or NOTHING TO JUDGE
+# is a counter that passed, and removes as before.
 set -u
 umask 077
 NAME=${1:-}
@@ -136,11 +140,13 @@ COUNTER_RC=$?
 echo "counter exit=$COUNTER_RC" >> "$LOG"
 node "$HERE/hour-stats.js" "$D" > "$STATS" 2>&1
 # Since Qwen2API-056 (2026-11-30): everything of the directory is here — the directory on the host goes, unless
-# KEEP_HOST=1 says otherwise, and unless a sum differed: then it is wanted for the retry. The checks are the host's,
-# on the host, before anything is removed; what they say is kept with the rest and shown below.
+# KEEP_HOST=1 says otherwise, unless a sum differed: then it is wanted for the retry, and — since Qwen2API-zps
+# (2026-12-01) — unless the counter fell of its own (its code 3): the pair on the host is wanted for the run that
+# reads it. A verdict — OK, LOOK, NOTHING TO JUDGE — is a counter that passed, and removes as before. The checks
+# are the host's, on the host, before anything is removed; what they say is kept with the rest and shown below.
 HOST_RC=0
 HOST_KEPT=no
-if [ "$MISMATCH" = 0 ] && [ "${KEEP_HOST:-0}" != 1 ]; then
+if [ "$MISMATCH" = 0 ] && [ "$COUNTER_RC" != 3 ] && [ "${KEEP_HOST:-0}" != 1 ]; then
   {
     echo "=== remove on the host: v2-logs-$NAME"
     ssh -o BatchMode=yes -o ConnectTimeout=20 "$PROD_HOST" "NAME=$NAME bash -s" <<'REMOVE' 2>&1
@@ -165,6 +171,8 @@ REMOVE
   HOST_RC=$RC
 elif [ "${KEEP_HOST:-0}" = 1 ]; then
   HOST_KEPT=by-KEEP_HOST
+elif [ "$COUNTER_RC" = 3 ]; then
+  HOST_KEPT=by-the-counter
 fi
 show "$LOG"
 echo "=== the counter over the whole life of the logs"
@@ -172,6 +180,7 @@ node "$HERE/print.js" "$COUNTER"
 echo "=== kept: $D (masked copies), $COUNTER, $STATS"
 if [ "$MISMATCH" != 0 ]; then kept_host ' — the sums did not match'; exit "$MISMATCH"; fi
 if [ "$HOST_KEPT" = by-KEEP_HOST ]; then echo "left on the host by KEEP_HOST=1: /root/v2-logs-$NAME"; exit 0; fi
+if [ "$HOST_KEPT" = by-the-counter ]; then echo "NOT REMOVED on the host: /root/v2-logs-$NAME — the counter fell (exit 3) and said nothing of the window; it goes by a fetch that ends well (this script again), or by hand after a look: rm -rf -- /root/v2-logs-$NAME"; exit 7; fi
 if [ "$HOST_RC" != 0 ]; then
   echo "NOT REMOVED on the host: /root/v2-logs-$NAME — the reason is above. It goes by this script again once the cause is gone, or by hand after a look: rm -rf -- /root/v2-logs-$NAME"
   exit 7

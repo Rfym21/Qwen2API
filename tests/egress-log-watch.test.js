@@ -337,6 +337,10 @@ test('as a command it reads stdin and leaves its verdict as the exit code', () =
     const empty = run('')
     assert.equal(empty.status, 2)
     assert.match(empty.stdout, /verdict: NOTHING TO JUDGE/)
+    // Its own code since Qwen2API-zps (2026-12-01): a run that fell says 3, and no feed makes it fall — the catch
+    // that leaves the code is read off the source, and what runs it (fetch-logs.sh) keeps the logs while it has
+    // not passed.
+    assert.ok(read('tools/egress-log-watch.js').includes('process.exitCode = 3'), 'the counter\'s own code of a fall')
 })
 
 test('a WAF challenge page under status 200 is counted as a challenge, not as a 200, and said', () => {
@@ -552,7 +556,15 @@ test('the shapes it reads are the shapes the code prints', () => {
         [worker, "log('signin-step', `${step} (${ms} ms)${road}`)"],
         [worker, "(road ? ` — ${road}` : '')"],
         [read('signin-worker/lib/worker-errors.js'), "const proxySaid = label => label === 'direct' ? 'direct' : label ? `proxy ${label}` : 'proxy ?'"],
-        [residents, "const proxyNote = entry => (entry.proxyLabel ? ` — ${proxySaid(entry.proxyLabel)}` : '')"]
+        [residents, "const proxyNote = entry => (entry.proxyLabel ? ` — ${proxySaid(entry.proxyLabel)}` : '')"],
+        // Since Qwen2API-zps (2026-12-01): the chats/new road's pair — the reason and the worker code it comes
+        // from —, the retry not made for a client gone (PR #91), and the three lines of a switch that had nowhere.
+        [read('src/utils/whole-answer-retry.js'), "const CHATS_NEW_TIMEOUT = 'egress_timeout'"],
+        [read('src/utils/whole-answer-retry.js'), "const CHATS_NEW_TIMED_OUT = 'chats_new_timeout'"],
+        [read('src/utils/whole-answer-retry.js'), "logger.warn(`${begunLine}不需要 (原因: client_left)`, 'REQUEST')"],
+        [read('src/utils/account-rotator.js'), "'没有未排除且可用的账户，停止重试'"],
+        [read('src/utils/account.js'), "'所有账户令牌都不可用'"],
+        [read('src/utils/request.js'), "'无法获取有效的访问令牌'"]
     ]
     for (const [source, template] of printed) assert.ok(source.includes(template), `reworded: ${template}`)
 })
@@ -766,7 +778,7 @@ test('a session qwen.ai refuses whatever sign-ins get is counted — the rotator
     assert.doesNotMatch(JSON.stringify([...report.unknown.keys()]), /example\.invalid/)
     // The complaint is of qwen.ai, and stays; said with what became of the switches — a begun line is a switch, a delivered line a request.
     assert.deepEqual(watch.complaints(report), [
-        'qwen.ai refused chats/new as upstream_session_unauthorized: 4; 4 switch(es) to another account, 2 request(s) delivered after one',
+        'qwen.ai refused chats/new as upstream_session_unauthorized: 4; 4 switch(es) to another account, 2 request(s) delivered by the switch\'s own answer',
         'qwen.ai refused chats/new as upstream_waf_challenge: 1',
         '1 answer(s) failed while the application handled them: 1 with a stream, 0 without'
     ])
@@ -941,17 +953,28 @@ test('a failure no retry takes is said as failed: with no retry after it, and af
     assert.deepEqual(watch.complaints(handled), ['1 answer(s) failed while the application handled them: 1 with a stream, 0 without'])
 })
 
-test('a retry that begins after no failure line — a chats/new that did not come back, the notice — takes nothing, and what the verdict says of those roads is as it was (Qwen2API-056)', () => {
-    // chats/new: the worker's line and the request module's, then the retry. The verdict tells the two under chats/new
-    // and under the worker — not under the sentence this change reads — so they are left as they were.
+test('a retry that begins after no failure line — the notice — takes nothing; the chats/new road\'s pair its retry takes since Qwen2API-zps (Qwen2API-056)', () => {
+    // chats/new: the worker's line and the request module's, then the retry. Since Qwen2API-zps (2026-12-01) the retry
+    // made for the timed-out call takes the pair — the other road that writes its failure lines before the retry
+    // (TAKES_A_FAILURE, src/utils/whole-answer-retry.js#reasonFor) — and neither line is named as a refusal while
+    // its client was told nothing of it; the counters are the other road's own, and the delivery closes it.
     const timedOut = watch.summarize([
         appLine(2, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
         appLine(2, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503'),
         ...retried(2, 'chats_new_timeout')
     ])
-    assert.equal(timedOut.counts.get('app.wholeAnswerRetry.taken'), undefined)
+    assert.equal(timedOut.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.equal(timedOut.counts.get('app.wholeAnswerRetry.taken.delivered'), 1)
     assert.equal(timedOut.counts.get('app.wholeAnswerRetry.delivered'), 1)
-    assert.deepEqual(watch.complaints(timedOut), ['chats/new failed otherwise: upstream_transport_error 1', 'the worker could not serve 1 call(s)'])
+    assert.deepEqual(watch.complaints(timedOut), [])
+    assert.deepEqual(saidTaken(watch.render(timedOut).text), [1, 1, 0])
+    // The pair without its retry — the feed ends before one begins, or no retry is the request's to have: both lines
+    // read as they always did.
+    const cutRoad = watch.complaints(watch.summarize([
+        appLine(2, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        appLine(2, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503')
+    ]))
+    assert.deepEqual(cutRoad, ['chats/new failed otherwise: upstream_transport_error 1', 'the worker could not serve 1 call(s)'])
     // The notice: its line is a WARN, and no failure.
     const notice = watch.summarize([...retried(2, 'daily_limit_notice')])
     assert.equal(notice.counts.get('app.wholeAnswerRetry.taken'), undefined)
@@ -1025,6 +1048,119 @@ test('two requests in one log: a retry takes the failure line before it and not 
     watch.summarize([...retriedStream(3, 'upstream_5xx, 502')], fed)
     assert.equal(fed.counts.get('app.wholeAnswerRetry.taken'), 1)
     assert.equal(fed.counts.get('app.wholeAnswerRetry.taken.delivered'), 1)
+})
+
+test('the chats/new road\'s pair, taken by the retry made for the timed-out call: both lines no longer refusals, the counters shared with the other road (Qwen2API-zps)', () => {
+    const pair = minute => [
+        appLine(minute, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        appLine(minute, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503')
+    ]
+    // Begun, and not delivered: the not-delivered complaint stays — the refusal's side —, and the pair is named by
+    // neither "chats/new failed otherwise" nor "the worker could not serve".
+    const open = watch.summarize([...STARTUP, ...generation(1), ...pair(2), ...retriedStream(2, 'chats_new_timeout', false)])
+    assert.equal(open.counts.get('app.wholeAnswerRetry.taken'), 1)
+    assert.equal(open.counts.get('app.wholeAnswerRetry.taken.delivered'), undefined)
+    assert.deepEqual(watch.complaints(open), [NOT_DELIVERED])
+    assert.deepEqual(saidTaken(watch.render(open).text), [1, 0, 1])
+    // Each road takes its own: a 5xx head's retry takes the request module's line, the chats/new road's retry takes
+    // the pair — one delivery of one reason closes its own only, the other stays on the refusal's side.
+    const both = watch.summarize([
+        ...STARTUP, ...generation(1),
+        ...refusedHead(2, 502), ...retriedStream(2, 'upstream_5xx, 502', false),
+        ...pair(3), ...retried(3, 'chats_new_timeout')
+    ])
+    assert.equal(both.counts.get('app.wholeAnswerRetry.taken'), 2)
+    assert.equal(both.counts.get('app.wholeAnswerRetry.taken.delivered'), 1)
+    assert.deepEqual(watch.complaints(both), [NOT_DELIVERED])
+    // A refusal of a session — a road of its own, whose complaint stays whatever became of the switches — is no
+    // line a chats_new_timeout retry takes; neither is one a worker line of another code follows.
+    const refusals = watch.summarize([
+        appLine(2, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        ...retried(3, 'chats_new_timeout'),
+        appLine(4, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (page_closed): the page went away'),
+        appLine(4, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_transport_error, status=503'),
+        ...retried(5, 'chats_new_timeout')
+    ])
+    assert.equal(refusals.counts.get('app.wholeAnswerRetry.taken'), undefined, 'the session refusal and the other code\'s pair are taken by nothing')
+    assert.deepEqual(watch.complaints(refusals), [
+        'qwen.ai refused chats/new as upstream_session_unauthorized: 1',
+        'chats/new failed otherwise: upstream_transport_error 1',
+        'the worker could not serve 1 call(s)'
+    ])
+})
+
+test('the retry not made for a client gone — the line PR #91 brought — is counted, not unknown; the failure it follows stays said (Qwen2API-zps)', () => {
+    const report = watch.summarize([
+        ...STARTUP,
+        ...generation(1),
+        ...refusedHead(2, 502),
+        appLine(2, 'WARN', 'REQUEST', '⚠️ 非流式整体重试不需要 (原因: client_left)'),
+        ...retriedStream(3, 'chats_new_timeout'),
+        appLine(3, 'WARN', 'REQUEST', '⚠️ 流式整体重试不需要 (原因: client_left)')
+    ])
+    assert.equal(report.counts.get('app.wholeAnswerRetry'), 1, 'the retry that did begin')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.clientLeft'), 2, 'the two the client\'s leave cancelled')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream.clientLeft'), 1, 'the stream\'s own word')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.taken'), undefined, 'a cancelled retry takes no failure line')
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    assert.equal(report.unknown.size, 0)
+    // No retry was begun, so the failure line before the first stays said: the complaint is as it always was.
+    assert.deepEqual(watch.complaints(report), ['1 chat request(s) failed: 1 with status 502'])
+})
+
+test('a switch that had nowhere to start — its three lines read as one run, counted, complained of nowhere; any other line closes the run (Qwen2API-zps)', () => {
+    const nowhere = minute => [
+        appLine(minute, 'WARN', 'ACCOUNT', '⚠️ 没有未排除且可用的账户，停止重试'),
+        appLine(minute, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用'),
+        appLine(minute, 'ERROR', 'TOKEN', '❌ 无法获取有效的访问令牌')
+    ]
+    const report = watch.summarize([...STARTUP, ...generation(1), ...nowhere(2)])
+    assert.equal(report.counts.get('app.switchNowhere.excluded'), 1)
+    assert.equal(report.counts.get('app.switchNowhere.tokens'), 1)
+    assert.equal(report.counts.get('app.switchNowhere.token'), 1)
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    assert.equal(report.counts.get('app.unclassified.ERROR'), undefined)
+    assert.equal(report.unknown.size, 0)
+    assert.deepEqual(watch.complaints(report), [], 'the refusal the switch was asked for is said on its own road')
+    // The run is one line wide: a line of another kind after it is read as itself, and the run's own third line
+    // closes it — a lone second line of another request's is not taken for the run's.
+    const closed = watch.summarize([...STARTUP, ...nowhere(2), appLine(3, 'ERROR', 'CHAT', '❌ 聊天处理错误')])
+    assert.equal(closed.counts.get('app.switchNowhere.tokens'), 1)
+    assert.equal(closed.counts.get('app.switchNowhere.token'), 1, 'the run\'s own third line')
+    assert.equal(closed.counts.get('app.unclassified.ERROR'), undefined, 'the run ended at the handler\'s line')
+    assert.equal(closed.counts.get('app.chatFailed'), 1)
+    // The second and third lines without the excluded line before them — the app's word that it has no account to
+    // send on at all — stay the unknown errors they always were.
+    const bare = watch.summarize([
+        ...STARTUP,
+        appLine(2, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用'),
+        appLine(2, 'ERROR', 'TOKEN', '❌ 无法获取有效的访问令牌')
+    ])
+    assert.equal(bare.counts.get('app.switchNowhere.tokens'), undefined)
+    assert.equal(bare.counts.get('app.switchNowhere.token'), undefined)
+    assert.equal(bare.counts.get('app.unclassified.ERROR'), 2)
+    // A lone second line after a completed run — no excluded line before it, the run closed at its third line — is
+    // that same word of a fault of the app's own, and not a part of the run behind it.
+    const lone = watch.summarize([
+        ...STARTUP,
+        ...nowhere(2),
+        appLine(4, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用')
+    ])
+    assert.equal(lone.counts.get('app.switchNowhere.tokens'), 1, 'the run\'s own')
+    assert.equal(lone.counts.get('app.unclassified.ERROR'), 1, 'the lone one after the run')
+    // Two runs in a row, and a worker line of another side's landing inside one — the run still reads.
+    const two = watch.summarize([
+        ...STARTUP,
+        ...nowhere(2),
+        ...nowhere(3),
+        appLine(4, 'WARN', 'ACCOUNT', '⚠️ 没有未排除且可用的账户，停止重试'),
+        'error: signin-worker egress: egress_failed (In-page fetch failed (network_error).)',
+        appLine(4, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用')
+    ])
+    assert.equal(two.counts.get('app.switchNowhere.excluded'), 3)
+    assert.equal(two.counts.get('app.switchNowhere.tokens'), 3)
+    assert.equal(two.counts.get('app.switchNowhere.token'), 2, 'the third run has no third line yet')
+    assert.equal(two.counts.get('app.unclassified.ERROR'), undefined)
 })
 
 test('which failure lines a whole retry can take is read off the code: a 5xx on the head of completions is the request module\'s line before its answer; a handler writes its own line only where no retry of that request follows (Qwen2API-056)', () => {

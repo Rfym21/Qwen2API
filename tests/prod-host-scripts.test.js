@@ -258,7 +258,7 @@ test('v2-read.sh reads and sends nothing: count and window ask docker for its li
         `  printf '%s\\n' "\${*//$'\\n'/ }" >> "${calls}"`,
         '  case "$1" in',
         `    ps) printf '%s\\n' ${names.map(name => `"${name}"`).join(' ')} ;;`,
-        "    logs) printf '%s\\n' '2026-11-29T10:00:00.000Z request POST /egress -> 200 5ms' '2026-11-29 10:00:01 [INFO] [REQUEST] 发送聊天请求' '2026-11-29 10:00:02 [WARN] [V2SESSION] ✅ v2 会话已续期 (ab@example.com, 触发原因: timer)' ;;",
+        "    logs) printf '%s\\n' '2026-11-29T10:00:00.000Z request POST /egress -> 200 5ms' '2026-11-29T10:00:03.000Z signin-step form filled (812 ms) — proxy G' '2026-11-29 10:00:01 [INFO] [REQUEST] 发送聊天请求' '2026-11-29 10:00:02 [WARN] [V2SESSION] ✅ v2 会话已续期 (ab@example.com, 触发原因: timer)' ;;",
         "    exec) printf '%s\\n' 'pages 3/20, sessions 3, queue [], grace 60000' ;;",
         '  esac',
         '}'
@@ -280,6 +280,9 @@ test('v2-read.sh reads and sends nothing: count and window ask docker for its li
     const window = run(['window', '2026-11-29T10:00:00Z', '5', '7'])
     assert.equal(window.status, 0, window.stderr)
     assert.match(window.stdout, /=== worker log since 2026-11-29T10:00:00Z\n.*request POST \/egress -> 200 5ms/)
+    // The steps of a password sign-in the filter lets through (Qwen2API-zps, 2026-12-01; the copy on the host goes
+    // by a separate word).
+    assert.match(window.stdout, /signin-step form filled \(812 ms\) — proxy G/)
     assert.match(window.stdout, /=== app log since 2026-11-29T10:00:00Z\n.*发送聊天请求/)
     // What it prints of the logs is masked: the account comes with its local part cut.
     assert.match(window.stdout, /ab\*\*\*@example\.com/)

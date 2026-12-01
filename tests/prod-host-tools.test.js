@@ -171,6 +171,43 @@ test('hour-stats.js: the refused-session line counts the accounts put out of rot
     assert.match(run('hour-stats.js', [quiet]), /refused session: accounts put out of rotation 0 \| asked again on another account: begun 0 \(a switch each\), delivered 0\)\n {2}put out at: \n/)
 })
 
+test('hour-stats.js: the chats/new road the whole retry takes, a switch that had nowhere to start, and the retry not made for a client gone — by the counter\'s patterns (Qwen2API-zps)', t => {
+    const dir = scratch(t)
+    const at = (second, level, module, message) => `2026-12-01 10:${String(Math.floor(second / 60)).padStart(2, '0')}:${String(second % 60).padStart(2, '0')} [${level}] [${module}] ${message}`
+    fs.writeFileSync(path.join(dir, 'worker.masked.log'), '2026-12-01T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(dir, 'app.masked.log'), [
+        at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求'),
+        // The road: the worker's refusal by the one code a chats_new_timeout retry follows, and the request asked
+        // again — begun, and delivered. A begun line of another reason stays another road's.
+        at(10, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        at(10, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: chats_new_timeout)'),
+        at(11, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: chats_new_timeout)'),
+        at(20, 'ERROR', 'CHAT', '❌ CHAT_CREATION_TRANSPORT=browser: chats/new через signin-worker не прошёл (egress_timeout): signin-worker egress: egress_timeout'),
+        at(21, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: upstream_5xx, 502)'),
+        // The switch that had nowhere to start: the three lines of one run. One of another request's, alone.
+        at(30, 'WARN', 'ACCOUNT', '⚠️ 没有未排除且可用的账户，停止重试'),
+        at(30, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用'),
+        at(30, 'ERROR', 'TOKEN', '❌ 无法获取有效的访问令牌'),
+        at(40, 'ERROR', 'ACCOUNT', '❌ 所有账户令牌都不可用'),
+        // The retry not made for a client gone, with and without the stream's word.
+        at(50, 'WARN', 'REQUEST', '⚠️ 非流式整体重试不需要 (原因: client_left)'),
+        at(51, 'WARN', 'REQUEST', '⚠️ 流式整体重试不需要 (原因: client_left)')
+    ].join('\n') + '\n')
+    const stats = run('hour-stats.js', [dir])
+    assert.match(stats, /chats\/new road: the worker could not carry 2 \| asked again for it: begun 1, delivered 1\n/)
+    // The lines are counted as lines are: the lone second line of another request's is a line of the same shape.
+    assert.match(stats, /switch nowhere \(a pass-over emptied the pool\): excluded 1 \| no tokens 2 \| no token to send on 1\n/)
+    assert.match(stats, /retries not made, the client gone while the attempt was out \(client_left\): 2\n/)
+    // Nothing of it in the logs: the lines are there and say zero.
+    const quiet = scratch(t)
+    fs.writeFileSync(path.join(quiet, 'worker.masked.log'), '2026-12-01T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(quiet, 'app.masked.log'), `${at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求')}\n`)
+    const empty = run('hour-stats.js', [quiet])
+    assert.match(empty, /chats\/new road: the worker could not carry 0 \| asked again for it: begun 0, delivered 0\n/)
+    assert.match(empty, /switch nowhere \(a pass-over emptied the pool\): excluded 0 \| no tokens 0 \| no token to send on 0\n/)
+    assert.match(empty, /retries not made, the client gone while the attempt was out \(client_left\): 0\n/)
+})
+
 // Qwen2API-9gu, item 6 (2026-11-28): the start record of cpu-watch.js told the number of processors under the name
 // `hz`, which is a tick rate. It is `cpus` now. The script reads /proc, so it does not run outside Linux: the
 // record is taken out of the file and made as the script makes it.
@@ -323,6 +360,21 @@ test('fetch-logs.sh: a fetch that ends well removes the directory on the host; K
     assert.ok(fs.existsSync(hostDir('empty')))
     assert.ok(noLines.stdout.endsWith(kept('empty', '')), noLines.stdout.slice(-400))
     assert.equal(removals(), before, 'no removal asked of the host on a failure')
+
+    // The counter fell of its own — its code 3 (Qwen2API-zps): everything of the directory is here, but the pair
+    // on the host is wanted for the run that reads it. The host is not asked to remove it, and the output says so
+    // with exit 7; a verdict — 0, 1 or 2 — is a counter that passed, and removes as before (the run «ok» above).
+    // process.exit(3) stands for the fall: the code of it is all the script reads.
+    fs.writeFileSync(`${here('repo/tools')}/egress-log-watch.js`, 'process.exit(3)\n')
+    const fell = run('fell')
+    assert.equal(fell.status, 7, fell.stdout)
+    assert.ok(fs.existsSync(hostDir('fell')), 'the counter that fell keeps the directory on the host')
+    assert.match(fell.stdout, /counter exit=3/)
+    assert.ok(fell.stdout.endsWith(`NOT REMOVED on the host: /root/v2-logs-fell — the counter fell (exit 3) and said nothing of the window; it goes by a fetch that ends well (this script again), or by hand after a look: rm -rf -- /root/v2-logs-fell\n`), fell.stdout.slice(-400))
+    fs.copyFileSync(path.join(tools, '..', 'egress-log-watch.js'), `${here('repo/tools')}/egress-log-watch.js`)
+    const again = run('again')
+    assert.equal(again.status, 0, again.stdout)
+    assert.equal(fs.existsSync(hostDir('again')), false, 'with the counter back, the next fetch removes as before')
 
     // A directory that is not what the script made is left, with the reason: a fifth entry; another owner; another
     // mode; a link where a directory should be; and — asked of the removal alone, run as the host runs it — a name
