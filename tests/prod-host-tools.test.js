@@ -132,6 +132,45 @@ test('hour-stats.js: the daily limit line counts the notice, the rotator\'s two 
     assert.match(run('hour-stats.js', [quiet]), /daily limit: noticed 0 \| every account out for the model: 0 \| marked: a model 0, an account 0 \| asked again: in the Anthropic stream 0 \(delivered 0\), in an agent's turn 0, the request's whole retry: begun 0 \(a switch each\), delivered 0\)\n {2}noticed at: {2}\| every account out at: {2}\| a model marked at: {2}\| an account marked at: \n/)
 })
 
+// Since Qwen2API-27f (2026-12-01): hour-stats.js has a line of a session sign-ins do not mend, read by the counter's patterns — the
+// rotator's mark (an account out of rotation for half an hour after two sign-ins in a row whose session was refused), and the request's
+// whole retry made for the refusal: a begun line for every switch, and a delivered line that says how many. What the app logs is as
+// tests/egress-log-watch.test.js has it.
+
+test('hour-stats.js: the refused-session line counts the accounts put out of rotation and the switches of the whole retry — with their times', t => {
+    const dir = scratch(t)
+    const at = (second, level, module, message) => `2026-12-01 10:${String(Math.floor(second / 60)).padStart(2, '0')}:${String(second % 60).padStart(2, '0')} [${level}] [${module}] ${message}`
+    fs.writeFileSync(path.join(dir, 'worker.masked.log'), '2026-12-01T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(dir, 'app.masked.log'), [
+        at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求'),
+        // The prod cycle of 01.12.2026 by one request, with what Qwen2API-27f makes of it: asked again, delivered.
+        at(10, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        at(10, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: session_refused)'),
+        at(11, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: session_refused, 1 switch)'),
+        // Two accounts refuse one request, a stream; a third answers.
+        at(30, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        at(30, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: session_refused)'),
+        at(30, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        at(30, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: session_refused)'),
+        at(31, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: session_refused, 2 switches)'),
+        // The rotator puts the first of them out of rotation: once per mark.
+        at(40, 'WARN', 'ACCOUNT', '⚠️ 账户 ske@example.invalid 会话连续 2 次在完整登录后被拒 (session_refused)，暂停轮询 30 分钟，至 10:40 UTC'),
+        // A whole retry of another reason: not this one's.
+        at(70, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: upstream_5xx, 502)'),
+        at(71, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: upstream_5xx, 502)')
+    ].join('\n') + '\n')
+    const stats = run('hour-stats.js', [dir])
+    assert.match(stats, /refused session: accounts put out of rotation 1 \| asked again on another account: begun 3 \(a switch each\), delivered 2\)\n {2}put out at: 10:00:40\n/)
+    // The switches are tallied with the other retries, by their reason, and the delivered ones without the count of switches.
+    assert.match(stats, /jk9 retries started: 4 .*"session_refused",3/)
+    assert.match(stats, /jk9 retries delivered: 3 .*"session_refused",2/)
+    // Nothing of it in the logs: the line is there and says zero.
+    const quiet = scratch(t)
+    fs.writeFileSync(path.join(quiet, 'worker.masked.log'), '2026-12-01T10:00:00.000Z request POST /egress -> 200 850ms\n')
+    fs.writeFileSync(path.join(quiet, 'app.masked.log'), `${at(0, 'INFO', 'REQUEST', '🌐 发送聊天请求')}\n`)
+    assert.match(run('hour-stats.js', [quiet]), /refused session: accounts put out of rotation 0 \| asked again on another account: begun 0 \(a switch each\), delivered 0\)\n {2}put out at: \n/)
+})
+
 // Qwen2API-9gu, item 6 (2026-11-28): the start record of cpu-watch.js told the number of processors under the name
 // `hz`, which is a tick rate. It is `cpus` now. The script reads /proc, so it does not run outside Linux: the
 // record is taken out of the file and made as the script makes it.

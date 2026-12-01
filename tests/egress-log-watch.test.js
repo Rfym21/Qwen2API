@@ -422,10 +422,12 @@ test('the shapes it reads are the shapes the code prints', () => {
         [worker, "log('egress', `${new URL(request.url).pathname} -> ${result.status} ("],
         [worker, '(CHALLENGE_NOTE[result.challenge] || \'\')'],
         [worker, "const CHALLENGE_NOTE = { page: ' — WAF challenge page', network: ' — WAF challenge page, kept from the call by the page' }"],
-        // Since Qwen2API-0c6: what the line says of an answer beyond its status.
+        // Since Qwen2API-0c6: what the line says of an answer beyond its status; since Qwen2API-27f a refusal's
+        // message after its code, in a bracket of its own.
         [worker, ' + answerNote(result))'],
-        [read('signin-worker/lib/egress-fetch.js'), 'notes.push(`code ${shown}`)'],
-        [read('signin-worker/lib/egress-fetch.js'), "notes.push('refused, no code')"],
+        [read('signin-worker/lib/egress-fetch.js'), 'notes.push(`code ${shown}${messageNote}`)'],
+        [read('signin-worker/lib/egress-fetch.js'), 'notes.push(`refused, no code${messageNote}`)'],
+        [read('signin-worker/lib/egress-fetch.js'), "const messageNote = message ? ` (message: ${message})` : ''"],
         [read('signin-worker/lib/egress-fetch.js'), "notes.push(`headers: ${shown.length ? shown.join(', ') : 'none'}`)"],
         [read('signin-worker/lib/egress-fetch.js'), "return notes.length ? ` — ${notes.join('; ')}` : ''"],
         // Since Qwen2API-xun, Qwen2API-nch and Qwen2API-ops: the page's token, a navigation's wait, a load's turn.
@@ -468,10 +470,17 @@ test('the shapes it reads are the shapes the code prints', () => {
         // Qwen2API-6qx (2026-11-29) a stream's own words on them.
         [read('src/utils/whole-answer-retry.js'), 'logger.warn(`${begunLine} (原因: ${reason})`, \'REQUEST\')'],
         [read('src/utils/whole-answer-retry.js'), 'logger.info(`${deliveredLine} (原因: ${reason}${switches})`, \'REQUEST\')'],
-        // Since Qwen2API-jy9 (2026-11-30): the delivered line of a request switched for the notice says how many.
-        [read('src/utils/whole-answer-retry.js'), "`, ${noticeSwitches} switch${noticeSwitches === 1 ? '' : 'es'}`"],
+        // Since Qwen2API-jy9 (2026-11-30): the delivered line of a request switched for the notice says how many; since
+        // Qwen2API-27f the same of a request switched for a refused session, by the same words.
+        [read('src/utils/whole-answer-retry.js'), "`, ${count} switch${count === 1 ? '' : 'es'}`"],
         [read('src/utils/whole-answer-retry.js'), "whole: ['非流式整体重试', '非流式整体重试成功'],"],
         [read('src/utils/whole-answer-retry.js'), "streamed: ['流式整体重试', '流式整体重试成功']"],
+        // Since Qwen2API-27f (2026-12-01): a session sign-ins do not mend — the rotator's mark, and the reason of the
+        // request's whole retry made for the refusal.
+        [read('src/utils/whole-answer-retry.js'), "const SESSION_REFUSED = 'session_refused'"],
+        [read('src/utils/account-rotator.js'), '会话连续 ${refusals} 次在完整登录后被拒 (${SESSION_REFUSED})，暂停轮询 ${'],
+        [read('src/utils/account-rotator.js'), '分钟，` +'],
+        [read('src/utils/account-rotator.js'), '`至 ${new Date(until).toISOString().slice(11, 16)} UTC`'],
         // Since Qwen2API-0mj (2026-11-30): the daily-limit notice — its line, the reason of the retry made for
         // it, and the two switches made inside a turn.
         [read('src/utils/upstream-error.js'), "const DAILY_LIMIT_NOTICE_LOG = 'daily_limit_notice'"],
@@ -703,6 +712,79 @@ test('a request switched more than once for the daily-limit notice is told from 
     assert.equal(report.counts.get('app.dailyLimitRetry.multi'), 2, 'two of the three needed more than one')
     assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
     assert.equal(report.counts.get('app.unclassified.INFO'), undefined)
+})
+
+test('a session qwen.ai refuses whatever sign-ins get is counted — the rotator’s mark, and the request asked again from another account — and the complaint of the refusal says what became of the requests (Qwen2API-27f)', () => {
+    // What the app logs (src/utils/account-rotator.js#recordSessionRefused; src/utils/whole-answer-retry.js): the mark
+    // of an account put out of rotation after two sign-ins in a row whose session was refused, and the whole retry
+    // made for a refused session — a begun line for every switch, and a delivered line that says how many there were.
+    const lines = [
+        // The prod cycle of 01.12.2026, by one request: refused, recovered, refused again — and, since Qwen2API-27f, asked again.
+        appLine(1, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        appLine(1, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: session_refused)'),
+        appLine(1, 'INFO', 'REQUEST', '📝 非流式整体重试成功 (原因: session_refused, 1 switch)'),
+        appLine(2, 'WARN', 'ACCOUNT', '⚠️ 账户 ske@example.invalid 会话连续 2 次在完整登录后被拒 (session_refused)，暂停轮询 30 分钟，至 14:05 UTC'),
+        // Two accounts refuse one request, a stream; a third answers.
+        appLine(3, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        appLine(3, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: session_refused)'),
+        appLine(3, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        appLine(3, 'WARN', 'REQUEST', '⚠️ 流式整体重试 (原因: session_refused)'),
+        appLine(3, 'INFO', 'REQUEST', '📝 流式整体重试成功 (原因: session_refused, 2 switches)'),
+        // A refusal past the ceiling: the client’s, as it was — begun lines up to the ceiling, and no delivery.
+        appLine(4, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_session_unauthorized, status=502'),
+        appLine(4, 'WARN', 'REQUEST', '⚠️ 非流式整体重试 (原因: session_refused)'),
+        appLine(4, 'ERROR', 'CHAT', '❌ 聊天处理错误'),
+        // What a refusal of another category is: not switched.
+        appLine(5, 'ERROR', 'CHAT', '❌ Qwen chat creation failed: category=upstream_waf_challenge, status=503')
+    ]
+    const report = watch.summarize(lines)
+    assert.equal(report.counts.get('app.chatsNewRefused.upstream_session_unauthorized'), 4)
+    assert.equal(report.counts.get('app.chatsNewRefused.upstream_waf_challenge'), 1)
+    assert.equal(report.counts.get('app.sessionRefused.cooldowns'), 1, 'once per mark')
+    assert.equal(report.counts.get('app.wholeAnswerRetry.session_refused'), 4, 'every switch that began')
+    assert.equal(report.counts.get('app.wholeAnswerRetry'), 4)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream'), 2)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.stream.delivered'), 1)
+    assert.equal(report.counts.get('app.wholeAnswerRetry.delivered'), 2)
+    assert.equal(report.counts.get('app.sessionRefusedRetry.delivered'), 2, 'the two requests delivered after a refused session')
+    assert.equal(report.counts.get('app.sessionRefusedRetry.switches'), 3, 'the switches they took, in all')
+    assert.equal(report.counts.get('app.sessionRefusedRetry.multi'), 1, 'one of the two needed more than one switch')
+    assert.equal(report.counts.get('app.dailyLimitRetry.delivered'), undefined, 'the notice’s switches are another count')
+    assert.equal(report.counts.get('app.unclassified.WARN'), undefined)
+    assert.equal(report.counts.get('app.unclassified.INFO'), undefined)
+    assert.equal(report.unknown.size, 0)
+    assert.doesNotMatch(JSON.stringify([...report.unknown.keys()]), /example\.invalid/)
+    // The complaint is of qwen.ai, and stays; said with what became of the switches — a begun line is a switch, a delivered line a request.
+    assert.deepEqual(watch.complaints(report), [
+        'qwen.ai refused chats/new as upstream_session_unauthorized: 4; 4 switch(es) to another account, 2 request(s) delivered after one',
+        'qwen.ai refused chats/new as upstream_waf_challenge: 1',
+        '1 answer(s) failed while the application handled them: 1 with a stream, 0 without'
+    ])
+})
+
+test('the message the worker says after a refusal’s code — ` — code unauthorized (message: …)` — leaves the code as it was read, in a whole answer and in a stream (Qwen2API-27f)', () => {
+    const report = watch.summarize([
+        `${at(0)} resident-open ok (1/16 pages, front-end 0.3.54)`,
+        `${at(1)} egress /api/v2/chats/new -> 200 (1/16 pages) — code unauthorized`,
+        `${at(1)} egress /api/v2/chats/new -> 200 (1/16 pages) — code unauthorized (message: Login expired for <address> (<ip>); sign in again)`,
+        `${at(1)} egress /api/v2/chats/new -> 200 (1/16 pages) — code unauthorized (message: a (message: not a bracket of the line’s))`,
+        // A code of more than one word, and one that ends in a bracket of its own, are not cut at the bracket of the message.
+        `${at(2)} egress /api/v2/chats/new -> 200 (1/16 pages) — code FAIL_SYS_USER_VALIDATE | RGV587_ERROR::SM::x`,
+        `${at(2)} egress /api/v2/files/getstsToken -> 200 (1/16 pages) — refused, no code (message: Verify, then retry)`,
+        `${at(2)} egress /api/v2/files/getstsToken -> 200 (1/16 pages) — refused, no code`,
+        `${at(3)} egress-stream ${COMPLETIONS} end (1200 ms) — code unauthorized (message: Token expired)`,
+        `${at(3)} egress-stream ${COMPLETIONS} egress_failed (900 ms) — refused, no code (message: x)`,
+        `${at(4)} request POST /egress -> 200 850ms`
+    ])
+    assert.equal(report.counts.get('egress.chatsNew.refused.unauthorized'), 3)
+    assert.equal(report.counts.get('egress.chatsNew.refused.FAIL_SYS_USER_VALIDATE | RGV587_ERROR::SM::x'), 1)
+    assert.equal(report.counts.get('egress./api/v2/files/getstsToken.refused.no_code'), 2)
+    assert.equal(report.counts.get('stream.refused.unauthorized'), 1)
+    assert.equal(report.counts.get('stream.refused.no_code'), 1)
+    assert.equal(report.counts.get('stream.failed.egress_failed'), 1)
+    assert.equal(report.counts.get('unparsed.worker'), undefined)
+    // The message goes into no name of a counter.
+    assert.equal([...report.counts.keys()].some(name => /message|address|expired|Verify/.test(name)), false)
 })
 
 test('a retry that was not delivered is not told from the lines alone — what ended it is, where it always was (Qwen2API-jk9)', () => {

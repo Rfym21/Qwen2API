@@ -107,6 +107,21 @@
  * by the end of the feed the verdict complains — the retry may have failed
  * without a line of its own —, so no refusal is hidden by the subtraction. The
  * lines are counted as every line is — the names of the old counters do not move.
+ *
+ * Since Qwen2API-27f (2026-12-01) it knows a session qwen.ai refuses whatever
+ * sign-ins get, and what the app does about it. Of the app: the rotator's mark —
+ * an account out of rotation for half an hour after two sign-ins in a row whose
+ * session was refused at once — `app.sessionRefused.cooldowns`, no complaint of
+ * its own; and the request's whole retry made for a refused session — the same
+ * two lines, with the reason session_refused: a begun line per switch
+ * (`app.wholeAnswerRetry.session_refused`, as every reason), and a delivered
+ * line that says how many there were, counted apart like the notice's switches
+ * (`app.sessionRefusedRetry.delivered`, `.switches`, `.multi`). The complaint of
+ * the refused chats/new stays — it is of qwen.ai —, said with how many switches
+ * to another account were made and how many requests were delivered after one. Of the worker: a refusal in the body of a 2xx
+ * may end with qwen.ai's message in a bracket of its own (` — code unauthorized
+ * (message: …)`); the code is read as it was, and the message goes into no
+ * name of a counter.
  */
 
 // Terminal colors, as the logger writes them on a console.
@@ -251,14 +266,20 @@ const challengeName = said => {
  * line says of it (Qwen2API-0c6): by its code ("code …"), or, one that
  * names none, by being one ("refused, no code"). Null when the line says
  * neither. Such an answer carries one note and no more — no headers, no
- * body — so the code is the whole rest of the note, whatever is in it.
+ * body —, so the code is the whole rest of the note, whatever is in it.
+ * Since Qwen2API-27f the note may end with qwen.ai's message in a bracket
+ * of its own, " (message: …)": the code is what stands before it, and the
+ * message goes into no name of a counter.
  * @param {string} [said] - What the worker wrote after " — "
  * @returns {{code: string}|null}
  */
 function bodyRefusal(said) {
     if (!said) return null
-    if (said.startsWith('code ')) return { code: said.slice(5).trim().slice(0, 80) }
-    return said === 'refused, no code' ? { code: NO_CODE } : null
+    // The bracket of the message, at the end of the note; a code that ends in a bracket of its own is not one.
+    const parts = /^(.*?)\s*\(message: .*\)$/.exec(said)
+    const note = parts ? parts[1] : said
+    if (note.startsWith('code ')) return { code: note.slice(5).trim().slice(0, 80) }
+    return note === 'refused, no code' ? { code: NO_CODE } : null
 }
 
 /**
@@ -593,6 +614,9 @@ function readAppLine(report, level, message, at) {
         // own word. Counted altogether, and by why: upstream_broke, network_error, upstream_5xx,
         // chats_new_timeout. What the reason carries after its comma — the relay's code, the status — stays
         // in the line. A stream's begun retries are counted on their own as well.
+        // The daily-limit notice's switches (Qwen2API-0mj, Qwen2API-jy9) are a begun line each, by their
+        // reason (daily_limit_notice); so since Qwen2API-27f are the switches for a session qwen.ai refused
+        // (session_refused): one begun line per switch, under the same two words of the retry.
         bump(report, 'app.wholeAnswerRetry')
         bump(report, `app.wholeAnswerRetry.${found[2]}`)
         if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream')
@@ -615,6 +639,17 @@ function readAppLine(report, level, message, at) {
         bump(report, 'app.dailyLimitRetry.delivered')
         bump(report, 'app.dailyLimitRetry.switches', Number(found[2]))
         if (Number(found[2]) > 1) bump(report, 'app.dailyLimitRetry.multi')
+        if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream.delivered')
+    } else if ((found = /^(非流式|流式)整体重试成功 \(原因: session_refused, (\d+) switch(?:es)?\)$/.exec(message))) {
+        // ...and the answer reached the client, after as many switches for a session qwen.ai refused as the line
+        // says (Qwen2API-27f, 2026-12-01; src/utils/whole-answer-retry.js): the request was asked again while the
+        // account that refused was passed over. Counted apart, like the notice's switches (app.sessionRefusedRetry.*):
+        // the requests of this road that were delivered after a refused session, the switches they took in all, and
+        // the ones among them that needed more than one — which is what one switch did not mend.
+        bump(report, 'app.wholeAnswerRetry.delivered')
+        bump(report, 'app.sessionRefusedRetry.delivered')
+        bump(report, 'app.sessionRefusedRetry.switches', Number(found[2]))
+        if (Number(found[2]) > 1) bump(report, 'app.sessionRefusedRetry.multi')
         if (found[1] === '流式') bump(report, 'app.wholeAnswerRetry.stream.delivered')
     } else if ((found = /^(非流式|流式)整体重试成功 \(原因: ([a-z_0-9]+)(?:, .*)?\)$/.exec(message))) {
         // ...and the retried answer reached the client.
@@ -677,6 +712,12 @@ function readAppLine(report, level, message, at) {
     } else if (/^账户 \S+ 额度已耗尽，暂停轮询 \d+ 分钟$/.test(message)) {
         // The same for the whole account — the old quota frame and qwen's 429 where no model is known.
         bump(report, 'app.quotaMarked.account')
+    } else if (/^账户 \S+ 会话连续 \d+ 次在完整登录后被拒 \(session_refused\)，暂停轮询 \d+ 分钟，至 \d\d:\d\d UTC$/.test(message)) {
+        // The rotator put an account out of rotation for a session its sign-ins do not mend (Qwen2API-27f; src/utils/
+        // account-rotator.js#recordSessionRefused): chats/new was refused again right after a password sign-in, twice
+        // in a row. Once per mark. Counted, and no complaint of this line's own — the refusals are counted and said
+        // by the line of the chats/new that failed; this is what the app did about them. The account goes nowhere.
+        bump(report, 'app.sessionRefused.cooldowns')
     } else if (level === 'ERROR' || level === 'WARN') {
         bump(report, `app.unclassified.${level}`)
         // What the message is, without the account in it: a log owes nobody those.
@@ -737,7 +778,16 @@ function complaints(report) {
     const minutes = minutesOf(report)
     const why = []
     for (const code of REFUSALS) {
-        if (count(`app.chatsNewRefused.${code}`)) why.push(`qwen.ai refused chats/new as ${code}: ${count(`app.chatsNewRefused.${code}`)}`)
+        if (count(`app.chatsNewRefused.${code}`)) {
+            // Since Qwen2API-27f: a session qwen.ai refused has the request asked again from another account
+            // (src/utils/whole-answer-retry.js), and the client learns nothing of the refusal. The complaint stays,
+            // for it is of qwen.ai and not of what the client got — said with what became of the switches: a begun
+            // line is a switch, not a request (a request is switched once per account that refuses), and a delivered
+            // line is a request.
+            const switched = code === 'upstream_session_unauthorized' ? count('app.wholeAnswerRetry.session_refused') : 0
+            why.push(`qwen.ai refused chats/new as ${code}: ${count(`app.chatsNewRefused.${code}`)}` +
+                (switched ? `; ${switched} switch(es) to another account, ${count('app.sessionRefusedRetry.delivered')} request(s) delivered after one` : ''))
+        }
     }
     // Any other way chats/new failed (a 409 with no session, an answer of an unknown shape, a quota):
     // in an hour through the pages there is no such thing as a harmless one.
