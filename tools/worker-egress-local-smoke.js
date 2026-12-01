@@ -972,7 +972,7 @@ async function main() {
         assert.equal(unrenewed.status, 200, JSON.stringify(unrenewed.body))
         assert.equal(standIn.auth.asked.length, 2)
         assert.equal(JSON.parse(unrenewed.body.body).authorization, `Bearer ${standIn.state.pageToken}`)
-        assert.ok(unrenewedLines.some(line => /token-refresh failed \(refused, status 401, code unauthorized, \d+ ms\)$/.test(line)), unrenewedLines.join('\n'))
+        assert.ok(unrenewedLines.some(line => /token-refresh failed \(refused, status 401, code unauthorized, \d+ ms\)(?: — proxy .*)?$/.test(line)), unrenewedLines.join('\n'))
         console.log('ok page token refused: the call went out all the same, on the token the page had')
 
         // Refused the way qwen.ai refused the worker's own refresh on 2026-11-27 — under a 200,
@@ -987,7 +987,7 @@ async function main() {
         assert.equal(standIn.auth.asked.length, 3)
         assert.equal(standIn.auth.asked[2].headers['x-request-origin'], standIn.origin)
         assert.equal(JSON.parse(badRequest.body.body).authorization, `Bearer ${standIn.state.pageToken}`)
-        assert.ok(badRequestLines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms\)$/.test(line)), badRequestLines.join('\n'))
+        assert.ok(badRequestLines.some(line => /token-refresh failed \(refused, status 200, code Bad_Request, \d+ ms\)(?: — proxy .*)?$/.test(line)), badRequestLines.join('\n'))
         console.log('ok page token refused under a 200 with Bad_Request (as on 2026-11-27): said so, and the call went out all the same')
         standIn.auth.refresh = 'ok'
 

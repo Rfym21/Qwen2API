@@ -447,14 +447,14 @@ test('the shapes it reads are the shapes the code prints', () => {
         [worker, '`${pathname} cancelled (${Date.now() - started} ms)`'],
         [worker, '`${pathname} end (${Date.now() - started} ms)'],
         [worker, '`${pathname} ${code} (${Date.now() - started} ms)`'],
-        [worker, "log('request', `${req.method} ${req.url} -> ${res.statusCode} ${Date.now() - started}ms`)"],
+        [worker, "log('request', `${req.method} ${req.url} -> ${res.statusCode} ${Date.now() - started}ms${tail}`)"],
         [residents, "log('resident-open', `ok (${pages.size}/${maxPages} pages, front-end "],
-        [residents, "log('resident-close', `${reason} (${pages.size} pages)`)"],
+        [residents, "log('resident-close', `${reason} (${pages.size} pages)${said ? ` — ${said}` : ''}`)"],
         [worker, "log('session', `acquired (${sessions.size} sessions)`)"],
         [worker, 'log(\'session\', \'cached\')'],
         [worker, "log('session', `queued (${Math.ceil(slot.waitMs)}ms)`)"],
         [worker, "log('silent-renew', `ok (${sessions.size} sessions)`)"],
-        [worker, "log('silent-renew', `failed (${error.code || 'error'})`)"],
+        [worker, "log('silent-renew', `failed (${error.code || 'error'}) — "],
         [worker, '(browser: ${headless ? `headless ${headlessMode}` : \'headed\'})'],
         [egress, 'chats/new через signin-worker не прошёл'],
         [request, '发送聊天请求失败: completions через signin-worker не прошёл'],
@@ -532,7 +532,7 @@ test('the shapes it reads are the shapes the code prints', () => {
         [read('src/utils/account.js'), "`页面${forgotten.page ? '已关闭' : '本无'}${FORGET_PROFILE_NOTE[forgotten.profile] || ''}）`"],
         // Since Qwen2API-qic (2026-11-28): what the line that ends a stream says of a refusal in the body of a 2xx.
         [worker, "${CHALLENGE_NOTE[result.challenge] || ''}${refusal ? refusal.note : ''}`)"],
-        [worker, "log('egress-stream', `${pathname} ${code} (${Date.now() - started} ms)` + (refusal ? refusal.note : ''))"],
+        [worker, "log('egress-stream', `${pathname} ${code} (${Date.now() - started} ms)` + (refusal ? refusal.note : '')"],
         [read('signin-worker/lib/egress-fetch.js'), 'return { code, note: answerNote('],
         [worker, "`${session ? 'session' : 'no session'}, ${page ? 'page' : 'no page'}, profile ${profile}`"],
         [worker, '`, a ${pending} still running`'],
@@ -542,7 +542,17 @@ test('the shapes it reads are the shapes the code prints', () => {
         [worker, "'a mark could not be read: its profile stays as it is'"],
         [worker, "'a mark that names no profile of its own was left alone'"],
         // Since Qwen2API-skb (2026-11-28): what the app says of a function-role delta it dropped.
-        [read('src/utils/chat-helpers.js'), 'Dropped upstream role:function delta with phase "${delta.phase}" and name "${interceptedName}"']
+        [read('src/utils/chat-helpers.js'), 'Dropped upstream role:function delta with phase "${delta.phase}" and name "${interceptedName}"'],
+        // Since Qwen2API-byl (2026-12-01): the line of a failure on the road ends with what it was — the proxy by its
+        // letter (`proxy C`, `direct`, `proxy ?`), and the browser's word of the request (splitRoad, readTransport); the steps of a
+        // password sign-in.
+        [worker, "const tail = res.statusCode >= 400 ? ` — ${[failure?.code, failure?.said].filter(Boolean).join(', ')}` : ''"],
+        [residents, "log('token-refresh', `ok (${took} ms, ${Math.round(answer.msLeft / 60000)} min left${wait})${proxyNote(entry)}`)"],
+        [residents, "log('token-refresh', `failed (${why}, ${took} ms${wait}) — ${roadSaid(entry, net)}`)"],
+        [worker, "log('signin-step', `${step} (${ms} ms)${road}`)"],
+        [worker, "(road ? ` — ${road}` : '')"],
+        [read('signin-worker/lib/worker-errors.js'), "const proxySaid = label => label === 'direct' ? 'direct' : label ? `proxy ${label}` : 'proxy ?'"],
+        [residents, "const proxyNote = entry => (entry.proxyLabel ? ` — ${proxySaid(entry.proxyLabel)}` : '')"]
     ]
     for (const [source, template] of printed) assert.ok(source.includes(template), `reworded: ${template}`)
 })
@@ -2020,4 +2030,138 @@ test('what the app dropped of qwen.ai’s function-role deltas is counted — on
     // Neither a phase nor a tool's name is a name of a counter.
     assert.match(text, /functionDeltaDropped {2}3/)
     assert.doesNotMatch(text, /code_interpreter|a_client_tool/)
+})
+
+// Since Qwen2API-byl (2026-12-01): the line of a failure on the road to qwen.ai ends with what it was — the proxy
+// by the letter `v2-acc.sh state` prints for it, and the browser's word of the request (net::ERR_…); and the steps of
+// a password sign-in are said as the flow reaches them. The wave of that day, as the worker writes it since.
+const under = (report, prefix) => Object.fromEntries([...report.counts].filter(([name]) => name.startsWith(prefix)))
+const unparsed = report => [...report.counts].filter(([name]) => name.startsWith('unparsed.'))
+    .reduce((sum, [, hits]) => sum + hits, 0)
+
+test('a failure on the road to qwen.ai is counted by proxy, by the browser’s word and by where the line said it (Qwen2API-byl)', () => {
+    const report = watch.summarize([
+        `${at(1)} token-refresh ok (1213 ms, 14 min left) — proxy A`,
+        `${at(1)} token-refresh ok (1213 ms, 14 min left, after a wait of 2100 ms) — proxy A`,
+        `${at(1)} token-refresh ok (1213 ms, 14 min left)`,
+        `${at(1)} token-refresh failed (network_error, 8183 ms) — proxy C, net::ERR_CONNECTION_RESET auth.qwen.ai/api/v2/auths/refresh`,
+        `${at(1)} token-refresh failed (network_error, 8183 ms, after a wait of 2100 ms) — proxy D, net::ERR_CONNECTION_RESET auth.qwen.ai/api/v2/auths/refresh`,
+        `${at(1)} token-refresh failed (refused, status 401, code unauthorized, 12 ms) — proxy B`,
+        `${at(2)} resident-close open_failed (3 pages) — proxy E, page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/`,
+        `${at(2)} request POST /egress -> 500 7780ms — browser_error, proxy E, page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/`,
+        `${at(2)} request POST /egress -> 502 8188ms — egress_failed, proxy C, net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chats/new`,
+        `${at(2)} request POST /egress -> 502 9355ms — egress_failed, proxy ?, page: net::ERR_TUNNEL_CONNECTION_FAILED auth.qwen.ai/api/v2/auths/refresh`,
+        `${at(2)} egress-stream ${COMPLETIONS} egress_failed (1000 ms) — code unauthorized (message: x) — proxy G, net::ERR_HTTP2_STREAM_ERROR chat.qwen.ai/api/v2/chat/completions`,
+        `${at(3)} request POST /renew -> 500 21932ms — browser_error, proxy J, page.goto: net::ERR_TIMED_OUT at https://chat.qwen.ai/`,
+        `${at(3)} silent-renew failed (error) — proxy L, page.goto: net::ERR_CONNECTION_RESET at https://chat.qwen.ai/`,
+        `${at(3)} request POST /egress -> 502 150ms — egress_failed, direct, In-page request failed (network_error: network error).`,
+        // Not on the road, whatever proxy they name: a refused sign-in, a script of the page, a profile that no longer
+        // authenticates, a renewal the session answered.
+        `${at(3)} request POST /session -> 401 4000ms — invalid_credentials, proxy K, Qwen rejected the credentials.`,
+        `${at(3)} request POST /egress -> 502 14ms — page_fault, proxy ?, In-page request failed (aborted_in_page).`,
+        `${at(3)} resident-close open_failed (0 pages) — proxy B, The persisted profile no longer authenticates.`,
+        `${at(3)} silent-renew failed (session_expired) — proxy B, The reloaded page produced no token.`,
+        // Nor a code that could be the road's without the browser's word: a browser that would not serve the auth form
+        // (a WAF page answering 403), a call cut by its own timer — and the same with the browser's word for that cut,
+        // net::ERR_ABORTED, which is the page's, not the road's.
+        `${at(3)} request POST /session -> 500 4000ms — browser_error, proxy K, Auth form load returned HTTP 403.`,
+        `${at(3)} request POST /egress -> 504 30005ms — egress_timeout, proxy L, In-page request failed (timeout).`,
+        `${at(3)} egress-stream ${COMPLETIONS} egress_timeout (35000 ms) — proxy G, net::ERR_ABORTED chat.qwen.ai/api/v2/chat/completions`,
+        // A stream that died on the road after its head, with no refusal said before: the line's tail is the road's part alone.
+        `${at(3)} egress-stream ${COMPLETIONS} egress_failed (1000 ms) — proxy H, net::ERR_HTTP2_STREAM_ERROR chat.qwen.ai/api/v2/chat/completions`,
+        // The page's own network error with the word of an abort standing by it — whatever wrote it: the line is on the road
+        // by the page's report, and net::ERR_ABORTED is not the browser's word of it.
+        `${at(3)} request POST /egress -> 502 8188ms — egress_failed, proxy M, net::ERR_ABORTED chat.qwen.ai/api/v2/chats/new`
+    ])
+    assert.equal(unparsed(report), 0)
+    assert.deepEqual(under(report, 'transport.proxy.'), {
+        'transport.proxy.C': 2, 'transport.proxy.D': 1, 'transport.proxy.E': 2, 'transport.proxy.G': 1,
+        'transport.proxy.H': 1, 'transport.proxy.J': 1, 'transport.proxy.L': 1, 'transport.proxy.M': 1,
+        'transport.proxy.?': 1, 'transport.proxy.direct': 1
+    })
+    assert.deepEqual(under(report, 'transport.net.'), {
+        'transport.net.ERR_CONNECTION_RESET': 4, 'transport.net.ERR_CONNECTION_CLOSED': 2,
+        'transport.net.ERR_TUNNEL_CONNECTION_FAILED': 1, 'transport.net.ERR_HTTP2_STREAM_ERROR': 2,
+        'transport.net.ERR_TIMED_OUT': 1
+    })
+    assert.deepEqual(under(report, 'transport.line.'), {
+        'transport.line.tokenRefresh': 2, 'transport.line.page': 1, 'transport.line.request': 6,
+        'transport.line.stream': 2, 'transport.line.silentRenew': 1
+    })
+    // What was counted before the tail is counted still — and a token renewed says its proxy.
+    assert.deepEqual(under(report, 'tokenRefresh.'), {
+        'tokenRefresh.ok': 3, 'tokenRefresh.ok.proxy.A': 2, 'tokenRefresh.failed.network_error': 2, 'tokenRefresh.failed.refused': 1
+    })
+    assert.deepEqual(under(report, 'silentRenew.'), { 'silentRenew.failed.error': 1, 'silentRenew.failed.session_expired': 1 })
+    assert.equal(report.counts.get('pages.closed.open_failed'), 2)
+    assert.deepEqual(under(report, 'workerHttp.'), {
+        'workerHttp.egress.500': 1, 'workerHttp.egress.502': 5, 'workerHttp.egress.504': 1,
+        'workerHttp.renew.500': 1, 'workerHttp.session.401': 1, 'workerHttp.session.500': 1,
+        'workerHttp.egress.504.noAnswer': 1
+    })
+    assert.equal(report.counts.get('stream.failed.egress_failed'), 2)
+    assert.equal(report.counts.get('stream.failed.egress_timeout'), 1)
+    assert.equal(report.counts.get('stream.refused.unauthorized'), 1)
+    // Said as a wave: how many failures, on how many proxies, which — and what the browser said.
+    const wave = watch.complaints(report).find(line => /on the road to qwen\.ai/.test(line))
+    assert.match(wave, /^12 failure\(s\) on the road to qwen\.ai, on 10 prox/)
+    for (const said of ['C 2', 'D 1', 'E 2', 'G 1', 'H 1', 'J 1', 'L 1', 'M 1', '? 1', 'direct 1',
+        'ERR_CONNECTION_RESET 4', 'ERR_CONNECTION_CLOSED 2', 'ERR_TIMED_OUT 1', 'ERR_TUNNEL_CONNECTION_FAILED 1', 'ERR_HTTP2_STREAM_ERROR 2']) {
+        assert.ok(wave.includes(said), `${said} in: ${wave}`)
+    }
+    assert.equal(wave.includes('ABORTED'), false, wave)
+    const { text } = watch.render(report)
+    assert.match(text, /failures on the road to qwen\.ai, by proxy[^\n]*\n {4}\? {2}1\n {4}C {2}2\n {4}D {2}1\n/)
+    assert.match(text, /failures on the road, by the browser’s word\n {4}ERR_CONNECTION_CLOSED {2}2\n {4}ERR_CONNECTION_RESET {2}4\n/)
+    assert.match(text, /failures on the road, by where the line was said\n {4}page {2}1\n {4}request {2}6\n/)
+    // A log from before the image has no tail: nothing of the road is counted in it, and nothing is unparsed.
+    const before = watch.summarize([
+        `${at(1)} token-refresh failed (network_error, 8183 ms)`,
+        `${at(1)} request POST /egress -> 502 8188ms`,
+        `${at(1)} resident-close open_failed (3 pages)`,
+        `${at(1)} silent-renew failed (browser_error)`
+    ])
+    assert.deepEqual(under(before, 'transport.'), {})
+    assert.equal(unparsed(before), 0)
+    // One failure on one proxy is no wave: the other complaints say it, and this one does not make it look like one.
+    const cut = `${at(1)} request POST /egress -> 502 8188ms — egress_failed, proxy C, net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chats/new`
+    const one = watch.summarize([cut])
+    assert.deepEqual(under(one, 'transport.proxy.'), { 'transport.proxy.C': 1 })
+    assert.equal(watch.complaints(one).some(line => /on the road to qwen\.ai/.test(line)), false)
+    // Three on one proxy are; two proxies with one each are.
+    const three = watch.complaints(watch.summarize([cut, cut, cut])).find(line => /on the road to qwen\.ai/.test(line))
+    assert.equal(three, '3 failure(s) on the road to qwen.ai, on 1 proxy: C 3; the browser said: ERR_CONNECTION_RESET 3')
+    assert.match(watch.complaints(watch.summarize([cut, cut.replace('proxy C', 'proxy D')])).find(line => /on the road/.test(line)),
+        /^2 failure\(s\) on the road to qwen\.ai, on 2 proxies: C 1, D 1; /)
+})
+
+test('the steps of a password sign-in are counted as the flow reaches them, with their times (Qwen2API-byl)', () => {
+    // One sign-in as the worker says it: seven steps, each with the time since the flow began — behind a proxy, by its letter, or not.
+    const flow = (minute, times, proxy) => [
+        ['begun', 0], ['/auth loaded', times[0]], ['form ready', times[1]], ['form filled', times[2]],
+        ['submitted', times[3]], ['left /auth', times[4]], ['token read', times[5]]
+    ].map(([step, ms]) => `${at(minute)} signin-step ${step} (${ms} ms)${proxy ? ` — proxy ${proxy}` : ''}`)
+    const report = watch.summarize([
+        ...flow(1, [400, 700, 2100, 2200, 6100, 6500], 'C'),
+        ...flow(2, [1200, 1500, 3400, 3500, 9100, 9500]),
+        // A sign-in that failed on the way: the steps it reached are counted, and the rest never came.
+        ...flow(3, [900, 1300, 3300, 3400, 0, 0], 'C').slice(0, 4),
+        `${at(3)} signin-step something else`,
+        `${at(1)} session acquired (1 sessions)`,
+        `${at(2)} session acquired (1 sessions)`
+    ])
+    assert.deepEqual(under(report, 'signinStep.'), {
+        ...Object.fromEntries(['begun', 'authLoaded', 'formReady', 'formFilled'].map(step => [`signinStep.${step}`, 3])),
+        ...Object.fromEntries(['submitted', 'leftAuth', 'tokenRead'].map(step => [`signinStep.${step}`, 2])),
+        ...Object.fromEntries(['begun', 'authLoaded', 'formReady', 'formFilled'].map(step => [`signinStep.${step}.proxy.C`, 2])),
+        ...Object.fromEntries(['submitted', 'leftAuth', 'tokenRead'].map(step => [`signinStep.${step}.proxy.C`, 1]))
+    })
+    assert.equal(unparsed(report), 1)
+    assert.equal(report.counts.get('signin.acquired'), 2)
+    const { text } = watch.render(report)
+    // In the order of the flow; of three times the middle one, and the longest.
+    assert.match(text, /password sign-ins, by step \(flows that reached it; median and longest ms since the flow began\)\n {4}begun {2}3; 0 \/ 0\n {4}authLoaded {2}3; 900 \/ 1200\n {4}formReady {2}3; 1300 \/ 1500\n/)
+    assert.match(text, / {4}tokenRead {2}2; 9500 \/ 9500\n/)
+    // By proxy, by its letter: two flows began behind C, one of them read its token.
+    assert.match(text, / {4}by proxy — begun: C 2; token read: C 1\n/)
 })
