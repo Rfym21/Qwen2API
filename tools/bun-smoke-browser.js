@@ -549,7 +549,8 @@ async function run({ startApplication, stopApplication, disposeApplication, bina
         }))
         assert.equal(added.status, 200, added.text)
         assert.deepEqual(worker.routes(), ['/session'])
-        assert.deepEqual(worker.to('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null })
+        // The letter of the account's proxy goes with every call since Qwen2API-byl: `direct` for an account without one.
+        assert.deepEqual(worker.to('/session')[0], { email: EMAIL, password: PASSWORD, proxy: null, proxyLabel: 'direct' })
         console.log('PASS: browser mode — an account is added through the worker')
 
         // 2. The first chats/new is refused as a session: reload, retry, and the answer through the relay.
@@ -565,7 +566,7 @@ async function run({ startApplication, stopApplication, disposeApplication, bina
         // What the binary did on 2026-11-24, said by itself: the recovery failed inside it (MODULE_NOT_FOUND).
         assert.ok(!log().includes('MODULE_NOT_FOUND'), `a session recovery failed in the application:\n${evidence(application.logs)}`)
         assert.deepEqual(worker.routes(), ['/session', '/egress', '/renew', '/egress', '/egress'])
-        assert.deepEqual(worker.to('/renew')[0], { email: EMAIL, proxy: null, force: true }, 'a refused session is a forced reload')
+        assert.deepEqual(worker.to('/renew')[0], { email: EMAIL, proxy: null, proxyLabel: 'direct', force: true }, 'a refused session is a forced reload')
         // What the page is asked for: the application builds it on QWEN_CHAT_PROXY_URL, which is the
         // stand-in here — and is qwen.ai's address on prod.
         assert.deepEqual(worker.to('/egress').map(call => call.url), [
