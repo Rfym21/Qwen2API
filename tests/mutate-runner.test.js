@@ -194,15 +194,18 @@ const recordsLeft = () => (fs.existsSync(journal) && fs.statSync(journal).isDire
     .filter(name => fs.existsSync(path.join(journal, name, 'meta.json')))
 
 // A record as the runner leaves it when it is stopped hard — written by hand, in its format: the
-// directory named by the file's real path, `original`, `mutant`, and `meta.json`.
-const writeRecord = (file, original, mutant, id, pid = NOBODY) => {
+// directory named by the file's real path, `original`, `mutant`, and `meta.json`. The `started` of
+// the records by hand is of a day gone by, save where a test needs it fresh: since Qwen2API-a85
+// the runner reads when the pid's process began, and a record written before that is another
+// process's.
+const writeRecord = (file, original, mutant, id, pid = NOBODY, started = '2026-11-30T19:00:00.000Z') => {
     let reached = file
     try { reached = fs.realpathSync.native(file) } catch { /* gone: named as it was */ }
     const record = path.join(journal, crypto.createHash('sha256').update(reached).digest('hex').slice(0, 16))
     fs.mkdirSync(record, { recursive: true })
     fs.writeFileSync(path.join(record, 'original'), original)
     fs.writeFileSync(path.join(record, 'mutant'), mutant)
-    fs.writeFileSync(path.join(record, 'meta.json'), JSON.stringify({ file, tree, id, started: '2026-11-30T19:00:00.000Z', pid }, null, 2) + '\n')
+    fs.writeFileSync(path.join(record, 'meta.json'), JSON.stringify({ file, tree, id, started, pid }, null, 2) + '\n')
     return record
 }
 
@@ -533,10 +536,13 @@ test('one file has one record however the tree is spelled: the record of a run s
 
 test('a record whose run is still going is not touched: --restore refuses it with the code 4, and takes it once that run is gone', () => {
     fs.writeFileSync(moduleFile, mutated())
-    const record = writeRecord(moduleFile, MODULE, mutated(), 'C1 add subtracts', process.pid)
+    // The record is written as the run itself writes it — a moment after its process began: the
+    // pid's process stood up before the record did (Qwen2API-a85).
+    const started = new Date().toISOString()
+    const record = writeRecord(moduleFile, MODULE, mutated(), 'C1 add subtracts', process.pid, started)
     const refused = run(['--restore'])
     assert.equal(refused.code, 4)
-    assert.ok(refused.lines[0].startsWith(`journal: NOT RESTORED — ${moduleFile} (mutant C1 add subtracts): the run that wrote the record (pid ${process.pid}, started 2026-11-30T19:00:00.000Z) is still going, and is not interfered with.`), refused.lines.join('\n'))
+    assert.ok(refused.lines[0].startsWith(`journal: NOT RESTORED — ${moduleFile} (mutant C1 add subtracts): the run that wrote the record (pid ${process.pid}, started ${started}) is still going, and is not interfered with.`), refused.lines.join('\n'))
     assert.ok(refused.lines[0].includes(`put the original from ${path.join(record, 'original')} back yourself and delete ${record}`), 'and says how it is met')
     assert.equal(fs.readFileSync(moduleFile, 'utf8'), mutated(), 'the file is left to that run')
     assert.equal(fs.existsSync(record), true)
@@ -544,12 +550,25 @@ test('a record whose run is still going is not touched: --restore refuses it wit
     // The same record, found by a run: said to be still going.
     const found = run([tree, spec('caught', [CAUGHT])])
     assert.equal(found.code, 4)
-    assert.ok(found.lines.includes(`  ${moduleFile} (mutant C1 add subtracts, started 2026-11-30T19:00:00.000Z, pid ${process.pid} — still going)`), found.lines.join('\n'))
+    assert.ok(found.lines.includes(`  ${moduleFile} (mutant C1 add subtracts, started ${started}, pid ${process.pid} — still going)`), found.lines.join('\n'))
     assert.equal(fs.readFileSync(moduleFile, 'utf8'), mutated())
 
     // That run is gone (the pid is no one's now): the record is taken.
     writeRecord(moduleFile, MODULE, mutated(), 'C1 add subtracts')
     assert.equal(run(['--restore']).code, 0)
+    assert.equal(fs.readFileSync(moduleFile, 'utf8'), MODULE)
+    assert.deepEqual(recordsLeft(), [])
+})
+
+test('a pid the system has given to another process is not the run: --restore restores over it, and says so (Qwen2API-a85)', () => {
+    fs.writeFileSync(moduleFile, mutated())
+    // The test process is alive, and stood up long after the record was written — what a reused pid
+    // looks like: the run died, and the system handed its pid to this process.
+    const started = new Date(Date.now() - 3_600_000).toISOString()
+    writeRecord(moduleFile, MODULE, mutated(), 'C1 add subtracts', process.pid, started)
+    const restored = run(['--restore'])
+    assert.equal(restored.code, 0, restored.lines.join('\n'))
+    assert.ok(restored.lines[0].startsWith(`journal: the pid ${process.pid} now belongs to another process (began `) && restored.lines[0].endsWith(`) — the run that wrote the record has ended; the record is restored over it (mutant C1 add subtracts)`), restored.lines.join('\n'))
     assert.equal(fs.readFileSync(moduleFile, 'utf8'), MODULE)
     assert.deepEqual(recordsLeft(), [])
 })

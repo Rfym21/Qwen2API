@@ -218,8 +218,14 @@ node tools/mutate.js --restore
   exactly once, `tests` a list of test files or of pairs `[file, test name
   pattern]`. An anchor found zero times, or more than once, makes the mutant
   `ESCAPED` with the count said, its tests not run. The specs of a task live
-  outside the repository, as they do now; `--check` looks for the anchors
-  alone and runs nothing (exit 1 when one is not found exactly once).
+  outside the repository, as they do now — the mutator's own self-check spec
+  is the exception: it lives at `tests/mutate-selfcheck-spec.js`, and its
+  anchors are held by `tests/mutate-selfcheck-spec.test.js`. `--check` looks
+  for the anchors alone and runs nothing (exit 1 when one is not found exactly
+  once); where an anchor landed is seen before a run with
+  `node tools/see-anchor.js <tree> <spec> <id>` — the line it met the anchor
+  at, and the file as the replacement leaves it (one «gone» mutant of a
+  session was an anchor not in its place).
 - The control comes first: every group of tests is run once on the tree as it
   is, and one that is not green stops the run — nothing is judged (exit 2). A
   mutant "caught" by a test that is red on its own proves nothing: on
@@ -237,7 +243,10 @@ node tools/mutate.js --restore
   directory>/qwen2api-mutate/`, and a run that finds a record there stops with
   the file it names (exit 4): `--restore` puts the original back first — not
   while the run that wrote the record is still going, which is refused the
-  same way. The journal of a container dies with it — after a hard stop
+  same way. Since Qwen2API-a85 (2026-12-01) the pid alone is not the whole
+  word: the record says when its run wrote it, and a live pid whose process
+  began after that is another process's — the record is restored over it, said
+  in the output. The journal of a container dies with it — after a hard stop
   there, compare the copy with the original (`diff -rq`).
 - The runs take the environment of CI's `regression` job (the variables of
   "The test gate") and the node that runs the script. On the host's Node 25

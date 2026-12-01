@@ -9,7 +9,11 @@
 # registry key - is said so, and the script ends with 1; the line of the script's own process says
 # so, and the current directory is read without the closing NUL some releases of Windows count in
 # its length.
-# Usage: powershell -NoProfile -File tools/diagnostics/find-cwd-holder.ps1 [<directory>]
+# Usage: powershell -NoProfile -File tools/diagnostics/find-cwd-holder.ps1 [<directory> [-Subtree]]
+# Since Qwen2API-a85 (2026-12-01): the switch -Subtree — the holders of the directory given, and of
+# every directory inside it (subdirectories of any depth); without it, as before, the exact
+# directory only. The comparison is by the same canon in both: long names, no trailing separator,
+# without case; the directory itself counts as inside.
 # Run it with a 64-bit PowerShell (System32, not SysWOW64). Reads the current directory of each
 # process from its process parameters; processes that cannot be opened are counted as unreadable.
 # Nothing is ended and nothing is changed: the temporary directory has the same entries after a
@@ -21,7 +25,7 @@
 # A directory is compared as the path it is spelled by: a mapped drive and the share behind it are
 # two names here, and so are a link and what it points at.
 # The script is ASCII on purpose: PowerShell 5.1 reads a file without a BOM as ANSI.
-param([string]$Directory = (Get-Location).Path)
+param([string]$Directory = (Get-Location).Path, [switch]$Subtree)
 
 $src = @'
 using System;
@@ -82,11 +86,19 @@ if ($null -eq $item -or -not $item.PSIsContainer -or $item.PSProvider.Name -ne '
 }
 "wanted: $Directory"
 $total = 0; $unreadable = 0; $hits = 0
+$prefix = $wanted + '\'
+if ($wanted.EndsWith('\')) { $prefix = $wanted }
 foreach ($p in Get-CimInstance Win32_Process) {
   $total++
   $cwd = [CwdReader]::Get([int]$p.ProcessId)
   if ($null -eq $cwd) { $unreadable++; continue }
-  if ([string]::Equals([CwdReader]::Canon($cwd), $wanted, [StringComparison]::OrdinalIgnoreCase)) {
+  $where = [CwdReader]::Canon($cwd)
+  $hit = if ($Subtree) {
+    [string]::Equals($where, $wanted, [StringComparison]::OrdinalIgnoreCase) -or $where.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+  } else {
+    [string]::Equals($where, $wanted, [StringComparison]::OrdinalIgnoreCase)
+  }
+  if ($hit) {
     $hits++
     $self = if ($p.ProcessId -eq $PID) { ' (this script)' } else { '' }
     "HOLDER {0} {1} created {2} parent {3} | {4}{5}" -f $p.ProcessId, $p.Name, $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'), $p.ParentProcessId, $cwd, $self

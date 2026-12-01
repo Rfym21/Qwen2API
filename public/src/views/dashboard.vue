@@ -173,6 +173,8 @@
               <span>{{ getStatusEmoji(token.email) }}</span>
               <span v-if="isOnCooldown(token.email)"
                     class="text-sm font-mono text-gray-700">{{ getCountdown(token.email) }}</span>
+              <span v-if="getCooldownReasonText(token.email)"
+                    class="text-xs font-medium text-red-500">{{ getCooldownReasonText(token.email) }}</span>
             </div>
             <div class="absolute inset-0 bg-white/30 backdrop-blur-md border border-white/30"></div>
             <div class="relative p-6 flex flex-col gap-4">
@@ -721,6 +723,21 @@ const getStatusTooltip = (email) => {
     return t('dash.acct.status.tokenExpiring')
   }
   return t('dash.acct.status.active')
+}
+
+// Since Qwen2API-jjw (2026-12-01): what keeps a cooldown — failures / quota / session_refused — is named
+// next to the countdown, in the words of the panel, not the API's value.
+const COOLDOWN_REASONS = Object.freeze({
+  failures: 'dash.acct.status.reasonFailures',
+  quota: 'dash.acct.status.reasonQuota',
+  session_refused: 'dash.acct.status.reasonSessionRefused'
+})
+const getCooldownReasonText = (email) => {
+  const s = accountStats.value[email]?.status
+  const reason = s?.kind === 'cooldown' ? s?.cooldownReason : null
+  if (typeof reason !== 'string' || reason === '') return ''
+  const key = COOLDOWN_REASONS[reason]
+  return key ? t(key) : reason
 }
 
 // CLI row hint — independent of the health badge above.

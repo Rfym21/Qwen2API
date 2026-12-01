@@ -472,7 +472,14 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                 // of the soonest mark; for any other reason it is what it is.
 
                 const verdict = spent ? null : judge(failure)
-                if (verdict === CLIENT_LEFT || (reason && gone())) return false
+                if (verdict === CLIENT_LEFT) {
+                    // Since Qwen2API-056 (2026-12-01): the request module's failure line is already in the
+                    // journal — without this one the reader sees a refusal delivered to a client that had
+                    // left, and nothing says why the request was not asked again.
+                    logger.warn(`${begunLine}不需要 (原因: client_left)`, 'REQUEST')
+                    return false
+                }
+                if (reason && gone()) return false
                 if (!verdict) {
                     // Not the retry's to mend — a first attempt that is not its, or the retry itself.
                     if (!failure.refused) throw failure.thrown || failure.broke

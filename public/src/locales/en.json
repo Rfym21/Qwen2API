@@ -17,6 +17,9 @@
       "status": {
         "active": "active",
         "cooldown": "Cooling down ({until} remaining)",
+        "reasonFailures": "failures",
+        "reasonQuota": "daily quota",
+        "reasonSessionRefused": "session refused",
         "tokenExpiring": "Token is about to expire",
         "cliDisabled": "CLI is disabled on the server (ENABLE_CLI=false)",
         "cliUnsupported": "CLI calling is not supported",
