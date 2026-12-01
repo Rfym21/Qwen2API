@@ -44,6 +44,16 @@ const normalizeOpenAIFinishReason = (upstreamReason, upstreamCompleted) => {
     return upstreamCompleted ? 'stop' : null
 }
 
+// Since Qwen2API-jjw (2026-12-01): the accounts whose session refused a request so far, for a resend of a handler's own to
+// pass over (utils/whole-answer-retry.js#refusedSessions) — the empty-output compensation, with a stream and without. The
+// resend takes an account itself, and the rotator hands back the least recently used one — the account that refused a
+// moment ago, once the whole retry switched the request away from it: asked again, it refused again, and the client got
+// the 502 of the refusal. Nothing when there are none: the options travel as they always did.
+const passOverRefusedSessions = options => {
+    const refused = options.wholeAnswerRetry?.refusedSessions?.() || []
+    return refused.length ? { excludeEmails: [...refused] } : {}
+}
+
 const writeOpenAIStreamError = (res, message, code = 'upstream_incomplete', type = 'upstream_stream_error', retryAfterSeconds = null) => {
     const error = { message, type, code }
     // Gemelo de anthropic.js#writeAnthropicError: con las cabeceras ya enviadas no hay
@@ -915,7 +925,10 @@ const handleStreamResponse = async (res, response, enable_thinking, enable_web_s
             try {
                 // Mismas opciones que la peticion original: sin ellas el reenvio no puede
                 // compactar ni reutilizar el prefijo de historial y quema un parse mas.
-                const retryResp = await requestSender(retryBody, options.upstreamOptions || {})
+                const retryResp = await requestSender(retryBody, {
+                    ...options.upstreamOptions,
+                    ...passOverRefusedSessions(options)
+                })
                 if (retryResp.status && retryResp.response) {
                     upstreamFinishReason = null
                     noticeWatch = createDailyLimitNoticeWatch()
@@ -1207,7 +1220,10 @@ const handleNonStreamResponse = async (res, response, enable_thinking, enable_we
             const retryBody = appendRetryHintToRequestBody(requestBody, buildEmptyOutputRetryHint())
             logger.warn('Agent 首次响应没有正文或工具调用，进行一次补偿重试', 'CHAT')
             try {
-                const retryResp = await requestSender(retryBody, options.upstreamOptions || {})
+                const retryResp = await requestSender(retryBody, {
+                    ...options.upstreamOptions,
+                    ...passOverRefusedSessions(options)
+                })
                 if (retryResp.status && retryResp.response) {
                     const before = fullContent
                     upstreamFinishReason = null

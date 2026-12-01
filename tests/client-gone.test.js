@@ -29,6 +29,7 @@ const { test, describe, it } = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const { Readable } = require('node:stream')
+const axios = require('axios')
 
 const accountManager = require('../src/utils/account')
 const modelsMap = require('../src/models/models-map.js')
@@ -37,13 +38,15 @@ const { logger } = require('../src/utils/logger')
 const { resetChatChallengeBreaker, isRateLimitError, isTransportInterruption } = require('../src/utils/upstream-error')
 const AccountRotator = require('../src/utils/account-rotator')
 const {
-  ClientGoneError, isClientGone, watchClient, consumeWhileClientStays
+  ClientGoneError, isClientGone, watchClient, consumeWhileClientStays, signalForTheSend, awaitWhileClientStays
 } = require('../src/utils/client-gone')
 const { runOpenAIAgentTurn, collectOpenAIAgentAttempt } = require('../src/utils/openai-agent-runtime')
 
 // The controllers capture sendChatRequest when they are first required: the stub goes in
-// before, and each test says what it answers.
+// before, and each test says what it answers. The real one is kept for the tests of the
+// send itself (the end of this file).
 const requestModule = require('../src/utils/request.js')
+const realSendChatRequest = requestModule.sendChatRequest
 let sendChatRequest = async () => ({ status: false, response: null })
 requestModule.sendChatRequest = (...args) => sendChatRequest(...args)
 const {
@@ -1313,4 +1316,149 @@ describe('Anthropic /v1/messages', () => {
         assert.equal(req.listenerCount('aborted') + req.listenerCount('close') + req.socket.listenerCount('close'), 0)
       })
   }
+})
+
+// ===================================================================================
+// The send itself (Qwen2API-056, the observation of 29.11). Until the answer was the reader's nobody ended the
+// call: a page went on waiting for qwen.ai's head for 120–170 s after its client was gone — busy all the while,
+// on an answer nobody would read. The send's signal ends it (utils/client-gone.js#signalForTheSend): on axios by
+// the signal, on the egress by hanging up on the relay (tests/browser-egress.test.js), on the impersonating
+// transport by killing curl (tests/impersonate-transport.test.js). Driven here through the real request module
+// on the direct road, with qwen.ai silent; and the two helpers on their own.
+// ===================================================================================
+describe('the send’s signal: a client that goes away while the call is out ends it at once', () => {
+  const config = require('../src/config')
+  const chatCreated = { status: 200, statusText: 'OK', headers: {}, data: { success: true, data: { id: 'chat-signal' } } }
+  /**
+   * qwen.ai as axios answers the direct road, each call held until the test lets it go — what the app sees while
+   * qwen.ai is silent on a call. A cancelled request is how axios ends one: the signal rejects it.
+   */
+  const qwenSilent = context => {
+    const realPost = axios.post
+    const transport = config.completionsTransport
+    const calls = []
+    axios.post = (url, data, requestConfig) => new Promise((resolve, reject) => {
+      const call = { url: String(url), signal: requestConfig?.signal ?? null, resolve }
+      calls.push(call)
+      call.signal?.addEventListener('abort', () => reject(new axios.CanceledError(undefined, requestConfig)), { once: true })
+    })
+    config.completionsTransport = 'axios'
+    context.after(() => { axios.post = realPost; config.completionsTransport = transport })
+    return calls
+  }
+  const gone = error => isClientGone(error)
+  const send = (req, extra = {}) => realSendChatRequest(requestBody, {
+    currentAccount: ACCOUNT, client: watchClient(req, ASKING), ...extra
+  })
+  const nothingCharged = context => {
+    const charged = ['recordAccountFailure', 'recordAccountError', 'recordAccountQuotaExhausted']
+      .map(name => context.mock.method(accountManager, name, () => {}))
+    return () => charged.reduce((sum, mock) => sum + mock.mock.callCount(), 0)
+  }
+
+  it('chats/new out, qwen.ai silent: the client leaving ends the send at once with ClientGoneError — the request is cancelled by its signal, nothing is asked again, logged or charged', HELD, async context => {
+    const logs = recordedErrors(context)
+    const charged = nothingCharged(context)
+    const calls = qwenSilent(context)
+    const req = liveRequest()
+    const sending = send(req).catch(error => error)
+
+    await until(() => calls.length === 1, 'chats/new out')
+    assert.match(calls[0].url, /\/chats\/new$/)
+    assert.equal(calls[0].signal?.aborted, false, 'the signal rides the call while the client is there')
+
+    req.leave()
+
+    const error = await sending
+    assert.ok(gone(error), `ClientGoneError, got ${error && error.code}: ${error && error.message}`)
+    assert.equal(calls[0].signal.aborted, true, 'the request was cancelled by its signal')
+    assert.equal(calls.length, 1, 'nothing was asked again')
+    assert.deepEqual(logs, [])
+    assert.equal(charged(), 0)
+  })
+
+  it('completions out, qwen.ai silent on its head: the same — the page’s 120–170 s were spent here', HELD, async context => {
+    const logs = recordedErrors(context)
+    const charged = nothingCharged(context)
+    const calls = qwenSilent(context)
+    const req = liveRequest()
+    const sending = send(req).catch(error => error)
+
+    await until(() => calls.length === 1, 'chats/new out')
+    calls[0].resolve(chatCreated)
+    await until(() => calls.length === 2, 'completions out')
+    assert.match(calls[1].url, /chat\/completions/)
+
+    req.leave()
+
+    const error = await sending
+    assert.ok(gone(error), `ClientGoneError, got ${error && error.code}: ${error && error.message}`)
+    assert.equal(calls[1].signal.aborted, true, 'the call was cancelled by its signal')
+    assert.equal(calls.length, 2, 'no retry of the transport for a client that left')
+    assert.deepEqual(logs, [])
+    assert.equal(charged(), 0)
+  })
+
+  it('a client that stays: the send waits for qwen.ai as before and hands its answer on — the signal is parted from the client once the send is over', HELD, async context => {
+    const calls = qwenSilent(context)
+    const req = liveRequest()
+    const sending = send(req)
+
+    await until(() => calls.length === 1, 'chats/new out')
+    calls[0].resolve(chatCreated)
+    await until(() => calls.length === 2, 'completions out')
+    calls[1].resolve({ status: 200, statusText: 'OK', headers: {}, data: fullAnswer('pong') })
+    const { status, response: answer } = await sending
+    assert.equal(status, true)
+    assert.equal(answer.destroyed, false, 'the answer — the stream itself — is the reader’s')
+
+    // The reader closes the answer for the client (consumeWhileClientStays, above); the send's part is over.
+    req.leave()
+    await pause(ASKING.pollMs * 3)
+    assert.equal(calls[1].signal.aborted, false, 'released: the client’s leaving no longer reaches the call')
+    answer.destroy()
+  })
+
+  it('a client already gone when the send begins: nothing is asked of qwen.ai — as before (Qwen2API-4l1)', HELD, async context => {
+    const calls = qwenSilent(context)
+    const req = liveRequest()
+    req.leave()
+    await assert.rejects(send(req), gone)
+    assert.deepEqual(calls, [])
+  })
+
+  it('the helpers: the signal is the client’s, the wait ends with the client, a late answer is kept, and a call that fails is its own failure', HELD, async () => {
+    // A call that cannot be cancelled from here — the worker's whole-answer call: out until qwen.ai answers.
+    const req = liveRequest()
+    const send = signalForTheSend(watchClient(req, ASKING))
+    assert.equal(send.signal.aborted, false)
+    let answer = null
+    const kept = []
+    const waiting = awaitWhileClientStays(() => new Promise(resolve => { answer = resolve }), send.signal, value => kept.push(value))
+    req.leave()
+    await assert.rejects(waiting, gone)
+    assert.equal(send.signal.aborted, true, 'the client’s leaving is the signal')
+    assert.deepEqual(kept, [], 'nothing came yet')
+    answer('late')
+    await pause(5)
+    assert.deepEqual(kept, ['late'], 'the answer, when it came, was kept')
+
+    // Released: the client's leaving no longer reaches the signal.
+    const other = liveRequest()
+    const second = signalForTheSend(watchClient(other, ASKING))
+    second.release()
+    other.leave()
+    assert.equal(second.signal.aborted, false)
+
+    // A signal already aborted starts nothing.
+    let started = 0
+    await assert.rejects(awaitWhileClientStays(() => { started += 1; return Promise.resolve(1) }, send.signal), gone)
+    assert.equal(started, 0)
+
+    // Without a signal the call is waited for as it is; a failure of its own is not the client's.
+    assert.equal(await awaitWhileClientStays(() => Promise.resolve('as is'), null), 'as is')
+    await assert.rejects(
+      awaitWhileClientStays(() => Promise.reject(new Error('qwen said no')), new AbortController().signal),
+      /qwen said no/)
+  })
 })

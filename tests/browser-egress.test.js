@@ -29,6 +29,7 @@ const transport = require('../src/utils/impersonate-transport')
 const { generateChatID, sendChatRequest } = require('../src/utils/request')
 const { ChatCreationError, isWafChallengeError, resetChatChallengeBreaker } = require('../src/utils/upstream-error')
 const { consumeSSEStream } = require('../src/utils/sse')
+const { watchClient, isClientGone } = require('../src/utils/client-gone')
 const { text } = require('node:stream/consumers')
 const { logger } = require('../src/utils/logger')
 
@@ -1777,6 +1778,95 @@ test('the consumer letting go of the answer ends the relay: the app hangs up on 
     assert.equal(await stopped.hungUp, false)
     // Neither cost a reload or a password.
     assert.deepEqual(worker.routes(), ['/egress', '/egress', '/egress', '/egress'])
+})
+
+// Since Qwen2API-056 (the observation of 29.11): until the answer was the reader's nobody ended the call — a page
+// went on waiting for qwen.ai's head for 120–170 s after its client was gone, busy all the while, on an answer
+// nobody would read. The send's signal (request.js#postChatRequest, utils/client-gone.js#signalForTheSend) ends
+// it: the app's wait ends at once in ClientGoneError, and the relay is hung up on — while it opens, as soon as
+// the worker hands it over —, which is what tells the worker to cut the fetch inside the page. The worker's
+// whole-answer call of chats/new cannot be cancelled from the app: only the wait for it ends. A client as
+// watchClient(req) makes one (tests/client-gone.test.js), gone when the test says.
+const leavingRequest = () => {
+    let address = { address: '127.0.0.1', family: 'IPv4', port: 42424 }
+    const socket = Object.assign(new (require('node:events').EventEmitter)(), { destroyed: false, address: () => address })
+    const req = Object.assign(new (require('node:events').EventEmitter)(), { socket, aborted: false })
+    req.leave = () => { address = null }
+    return req
+}
+const ASKING = { pollMs: 5 }
+const gone = error => isClientGone(error)
+
+test('the client going away while the worker has not yet taken the completions call: the send ends at once, and the relay is hung up on the moment the worker hands it over', { timeout: 10000 }, async () => {
+    config.completionsTransport = 'browser'
+    const account = givenAccount()
+    // The worker takes its time about the call: nothing is answered until the test says so.
+    const stream = relay()
+    let taking = null
+    worker.script.egress = body => (body.stream !== true ? egress(chat('chat-1')) : (res, req) => { taking = { res, req } })
+    const req = leavingRequest()
+    const sending = sendChatRequest(BODY, { currentAccount: account, client: watchClient(req, ASKING) }).catch(error => error)
+    await until(() => taking !== null, 'the call reached the worker')
+
+    req.leave()
+
+    const error = await sending
+    assert.ok(gone(error), `ClientGoneError, got ${error && error.code}: ${error && error.message}`)
+    assert.deepEqual(worker.routes(), ['/egress', '/egress'], 'chats/new, and the completions call — nothing more')
+    assert.deepEqual(logs, [], 'nothing failed: no line of an error or a warning')
+    // The worker takes the call after all, and qwen.ai answers its head: hung up on before the app reads a word of it.
+    stream.open(taking.res, taking.req)
+    stream.head()
+    assert.equal(await stream.hungUp, false)
+    assert.deepEqual(logs, [])
+})
+
+test('the client going away while qwen.ai’s head is waited for: the relay is hung up on at once, and nothing failed', { timeout: 10000 }, async () => {
+    config.completionsTransport = 'browser'
+    const account = givenAccount()
+    // The worker hands the relay over at once; qwen.ai's head is what is waited for from there. The answer's head
+    // alone is written out — nothing is said until the test is —, which is what makes the relay the app's.
+    const stream = relay()
+    let opened = false
+    const open = stream.open
+    stream.open = (res, req) => { open(res, req); res.flushHeaders(); opened = true }
+    scripted(stream)
+    const req = leavingRequest()
+    const sending = sendChatRequest(BODY, { currentAccount: account, client: watchClient(req, ASKING) }).catch(error => error)
+    await until(() => opened, 'the relay is open')
+    // The app has the worker's answer under way and waits for its first event.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(completionsCalls().length, 1)
+
+    req.leave()
+
+    const error = await sending
+    assert.ok(gone(error), `ClientGoneError, got ${error && error.code}: ${error && error.message}`)
+    assert.equal(await stream.hungUp, false, 'hung up on before the head: the page’s fetch is cut')
+    assert.deepEqual(worker.routes(), ['/egress', '/egress'], 'nothing more was asked')
+    assert.deepEqual(logs, [])
+})
+
+test('chats/new out on the page, qwen.ai silent: the send ends at once with the client’s leaving; the worker’s call goes on, and its answer, accepted, still marks the session', { timeout: 10000 }, async t => {
+    const account = givenAccount()
+    let answer = null
+    worker.script.egress = () => new Promise(resolve => { answer = () => resolve(egress(chat('chat-1'))) })
+    const marked = t.mock.method(sessionPersistence, 'markSessionAccepted')
+    const req = leavingRequest()
+    const sending = sendChatRequest(BODY, { currentAccount: account, client: watchClient(req, ASKING) }).catch(error => error)
+    await until(() => answer !== null, 'chats/new is out on the page')
+
+    req.leave()
+
+    const error = await sending
+    assert.ok(gone(error), `ClientGoneError, got ${error && error.code}: ${error && error.message}`)
+    assert.equal(worker.count('/egress'), 1, 'completions is not asked of a client that left')
+    assert.deepEqual(logs, [])
+    assert.equal(marked.mock.callCount(), 0, 'qwen.ai has said nothing yet')
+    // The worker's call is not the app's to cancel: its answer, when it comes, is kept as any other's.
+    answer()
+    await until(() => marked.mock.callCount() === 1, 'the late answer marked the session accepted')
+    assert.deepEqual(marked.mock.calls.map(call => call.arguments), [[EMAIL]])
 })
 
 test('a slow first frame is not waited for past the grace: the answer goes on as it is, refusal or not', { timeout: 10000 }, async () => {

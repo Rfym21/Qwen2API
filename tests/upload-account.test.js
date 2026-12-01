@@ -47,6 +47,9 @@ let uploads = []
 let chats = []
 let sent = []
 let generations = []
+// Since Qwen2API-m2o: what the request module's stand-in answers, when a test scripts it — one answer per call it
+// is asked for; without one the stand-in refuses as before.
+let responder = null
 uploadModule.uploadFileToQwenOss = async (buffer, filename, token, account) => {
   uploads.push({ account, filename, bytes: buffer.length })
   return { status: 200, file_url: `https://files.example.invalid/${uploads.length}.png`, file_id: `file-${uploads.length}` }
@@ -57,6 +60,10 @@ requestModule.generateChatID = async (token, model, account) => {
 }
 requestModule.sendChatRequest = async (body, options) => {
   sent.push({ body, options })
+  if (responder) {
+    const answer = await responder(body, options)
+    if (answer !== undefined) return answer
+  }
   return { status: false, response: null }
 }
 
@@ -167,6 +174,7 @@ test.beforeEach(() => {
   chats = []
   sent = []
   generations = []
+  responder = null
   imgCacheManager.clear()
   // Through the page, as on prod: the generation is the page's own fetch.
   config.chatCreationTransport = 'browser'
@@ -383,4 +391,85 @@ describe('a picture request: the account is taken for the request’s model', ()
     assert.equal(sent.length, 1)
     assert.equal(sent[0].options.currentAccount, SECOND)
   })
+})
+
+// Since Qwen2API-m2o (2026-12-01): the stream's own failover of /v1/messages — a quota frame, or a transport that
+// broke, before a single block was shown — makes the round again, and the resend names no account: the rotator took
+// another. For a request whose pictures were uploaded from an account's page no other account can serve it
+// (Qwen2API-fjk): the model would have answered without seeing them, and nothing would have said so. Bound to the
+// account, the stream answers the failure as it is — as it does for the daily-limit notice (Qwen2API-0mj). A request
+// that uploaded nothing is switched as before, and that is the control of each case.
+describe('/v1/messages: a picture, and the stream’s failover before any block is shown', () => {
+  const frame = payload => `data: ${JSON.stringify(payload)}\n\n`
+  const answerFrame = content => frame({ choices: [{ delta: { phase: 'answer', content, status: null }, finish_reason: null }] })
+  const stopFrame = () => frame({ choices: [{ delta: {}, finish_reason: 'stop' }] })
+  const answer = content => [answerFrame(content), stopFrame(), 'data: [DONE]\n\n']
+  // The quota packet as Qwen sends it in a frame of the answer (tests/upstream-quota-429.test.js).
+  const QUOTA = frame({ success: false, data: { code: 'RateLimited', details: "You've reached the upper limit for today's usage." } })
+  const streamOf = chunks => {
+    async function* gen() { for (const chunk of chunks) yield Buffer.from(chunk) }
+    const stream = gen()
+    stream.on = () => stream
+    return stream
+  }
+  // A transport that broke before its first byte, as the direct transports report one (tests/daily-limit-retry.test.js).
+  const brokenStream = () => {
+    async function* gen() {
+      yield* []
+      throw Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+    }
+    const stream = gen()
+    stream.on = () => stream
+    return stream
+  }
+  const anthropicWithPicture = () => ({ model: MODEL, max_tokens: 32, stream: true, messages: [{ role: 'user', content: [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from('anthropic picture').toString('base64') } },
+    { type: 'text', text: 'What is on it?' }
+  ] }] })
+  const textOnly = () => ({ model: MODEL, max_tokens: 32, stream: true, messages: [{ role: 'user', content: 'Say pong.' }] })
+  /** The first answer is `first`, from the first account; the second, if any, is the second account's `pong`. */
+  const answering = first => {
+    responder = async () => (sent.length === 1
+      ? { status: true, currentAccount: FIRST, response: typeof first === 'function' ? first() : streamOf(first) }
+      : { status: true, currentAccount: SECOND, response: streamOf(answer('pong')) })
+  }
+
+  for (const [what, first, answered] of [
+    ['a quota frame', [QUOTA], 429],
+    ['a transport that broke', brokenStream, null]
+  ]) {
+    it(`${what}: not sent again — the request stays on the account of its upload, and the failure is the way out`, async () => {
+      answering(first)
+      const res = bunResponse()
+      await handleAnthropicMessages(liveRequest({ body: anthropicWithPicture() }), res)
+
+      assert.deepEqual(uploads.map(call => call.account.email), [FIRST.email])
+      assert.equal(sent.length, 1, 'no other account can serve a request with pictures')
+      assert.equal(sent[0].options.currentAccount, FIRST)
+      assert.doesNotMatch(res.output, /pong/)
+      if (answered) {
+        // The quota as the first frame: the response was still free, and the client gets the quota's own status.
+        assert.equal(res.statusCode, answered, res.output)
+        assert.equal(res.headersSent, true)
+      } else {
+        // A break: the stream was begun, and is ended with its error event — the way a break past the failover's
+        // means always went out.
+        assert.match(res.output, /event: message_start/)
+        assert.match(res.output, /event: error/)
+      }
+    })
+
+    it(`${what}, on a request that uploaded nothing: sent again on another account, as before`, async () => {
+      answering(first)
+      const res = bunResponse()
+      await handleAnthropicMessages(liveRequest({ body: textOnly() }), res)
+
+      assert.deepEqual(uploads, [])
+      assert.equal(sent.length, 2, 'the failover was made')
+      assert.deepEqual(sent[1].options.excludeEmails, [FIRST.email])
+      assert.equal('currentAccount' in sent[1].options, false, 'the resend lets the rotator take the account')
+      assert.match(res.output, /pong/)
+      assert.doesNotMatch(res.output, /event: error/)
+    })
+  }
 })

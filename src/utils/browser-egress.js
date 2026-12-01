@@ -12,6 +12,7 @@ const {
 const { SigninError } = require('./signin-error')
 const { generateUUID } = require('./tools.js')
 const { logger } = require('./logger')
+const { ClientGoneError, isClientGone, awaitWhileClientStays } = require('./client-gone')
 
 /**
  * App side of the browser egress (Qwen2API-3ue.2 and .3, docs/browser-egress-design.md).
@@ -131,7 +132,12 @@ async function postChat(context) {
 }
 
 const accepted = async context => {
-    const chatId = await postChat(context)
+    // Since Qwen2API-056 (2026-12-01): the client's leaving is not waited out. The worker's call is not the app's to cancel — out on the
+    // page, it ends when qwen.ai answers —; what ends at once is the app's wait for it, in ClientGoneError (request.js#postChatRequest
+    // ends the send with it). An answer that comes all the same, accepted, still marks the session accepted, as late as it is: it is
+    // evidence of the session, not of the request.
+    const chatId = await awaitWhileClientStays(() => postChat(context), context.signal || null,
+        () => sessionPersistence.markSessionAccepted(context.email))
     sessionPersistence.markSessionAccepted(context.email)
     return chatId
 }
@@ -159,14 +165,17 @@ const removedRequest = email => {
  * @param {Object} [options.account] - Account (email, proxy)
  * @param {string} options.url - chats/new URL
  * @param {object} options.body - FE-shaped request body
+ * @param {AbortSignal|null} [options.signal] - Since Qwen2API-056: the send's signal (request.js#postChatRequest). A client that goes
+ *   away while the call is out is not waited for: the call ends in ClientGoneError, and the retry a recovery would have made is not
+ *   started for it. A caller that brings none is read as before.
  * @returns {Promise<string>} Chat ID
  * @throws {ChatCreationError}
  */
-async function createChat({ account, url, body }) {
+async function createChat({ account, url, body, signal = null }) {
     // The worker pins /egress to the chat origin too; this keeps the app-side refusal the direct path's.
     if (new URL(url).origin !== store.chatOrigin) throw new Error('Unexpected v2 chat origin')
     const email = account?.email
-    const context = { email, account, url, body }
+    const context = { email, account, url, body, signal }
     // The session as of the call. None of it is sent — the Bearer is the
     // page's (Qwen2API-jr9) — but it says whether the account has one at all,
     // and below whether a sibling request replaced it while the call was out.
@@ -313,13 +322,23 @@ const settlesWithin = async (promise, ms) => {
  *   refused session, a misconfigured worker as its SigninError
  */
 async function openCompletions(context) {
+    // Since Qwen2API-056 (2026-12-01): the send's signal — the client's leaving, from the call out to the hand-off
+    // (request.js#postChatRequest). Until the answer is the reader's nobody else would end the call, and on prod a page went on
+    // waiting for qwen.ai's head for 120–170 s after its client was gone, busy all the while. What ends at once is the app's
+    // wait, in ClientGoneError: the caller lets it out as it lets out a read the client ended. The worker's call itself
+    // is not the app's to cancel while it is out — the worker answers the app with qwen.ai's head (signin-worker/
+    // server.js#relayEgress writes its own head on the page's), and takes no other word than its relay going: the relay
+    // is hung up on the moment the worker hands it over, and the worker, seeing it go, aborts the fetch inside the page.
+    // Until that moment the page waits for qwen.ai as it did.
+    const signal = context.signal || null
     let relay
     try {
-        relay = await signinWorker.egressStream(context.email, context.account, {
+        relay = await awaitWhileClientStays(() => signinWorker.egressStream(context.email, context.account, {
             // The page's own completions call says `accept: application/json`, where its other XHRs carry axios's default.
             url: context.url, headers: egressHeaders('application/json'), body: context.body, timeoutMs: context.timeoutMs
-        })
+        }), signal, late => late.close())
     } catch (error) {
+        if (isClientGone(error)) throw error
         // The account was removed from the app while this request was out on it
         // (Qwen2API-u50): thrown as it is, ahead of the relay failure a retry
         // would mend — it is neither that nor the account's fault.
@@ -389,6 +408,17 @@ async function openCompletions(context) {
         clearTimeout(watchdog)
         relay.close()
         iterator.return?.().catch?.(() => {})
+        signal?.removeEventListener('abort', onClientLeft)
+    }
+    // The client going away from here to the end of the answer hangs up on the relay (Qwen2API-056); its listener is dropped with the
+    // watchdog, when the answer is over or hung up on.
+    const onClientLeft = () => stop()
+    if (signal) {
+        if (signal.aborted) {
+            stop()
+            throw new ClientGoneError()
+        }
+        signal.addEventListener('abort', onClientLeft)
     }
 
     let head
@@ -400,6 +430,8 @@ async function openCompletions(context) {
         }
     } catch (error) {
         stop()
+        // Hung up on for a client that went away: not a failure of the relay's (Qwen2API-056).
+        if (signal?.aborted) throw new ClientGoneError()
         throw error
     }
 
@@ -559,6 +591,10 @@ async function streamCompletions(context) {
  * @param {string} context.url - completions URL
  * @param {string} context.body - The v2.1 request body, serialized
  * @param {number} [context.timeoutMs] - How long qwen.ai may fall silent
+ * @param {AbortSignal|null} [context.signal] - Since Qwen2API-056: the send's signal (request.js#postChatRequest). A client that goes away
+ *   while the call is out ends it in ClientGoneError — the relay is hung up on (openCompletions) —, and a call the loop would make
+ *   after it is refused at its start: a refusal the client never heard ends nothing but the call. A caller that brings none is read
+ *   as before.
  * @returns {Promise<object>} axios-shaped response with data as a Readable
  */
 async function postCompletions(context) {

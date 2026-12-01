@@ -52,6 +52,7 @@ const upstreamError = require('../src/utils/upstream-error')
 const { createDailyLimitNoticeWatch, unclassifiedFailure, DAILY_LIMIT_RETRY_LOG, DailyLimitNoticeError, withQuotaWait, describeUpstreamFailure } = upstreamError
 const { createWholeAnswerRetry, setWholeAnswerRetryForTests, WHOLE_ANSWER_RETRY_BUDGET_MS, DAILY_LIMIT_SWITCHES_MAX } = require('../src/utils/whole-answer-retry')
 const { oneAccountForRequest } = require('../src/utils/chat-helpers')
+const { runOpenAIAgentTurn } = require('../src/utils/openai-agent-runtime')
 const config = require('../src/config/index.js')
 const { logger } = require('../src/utils/logger')
 // What the Anthropic handler asks the request module to forget of a reused history prefix.
@@ -1349,6 +1350,27 @@ describe('Qwen2API-jy9: the notice is switched while another account is left for
     }
   })
 
+  // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the failover passes over the accounts whose session refused the request too
+  // (utils/whole-answer-retry.js#refusedSessions) — filled, that list is the subject of tests/session-refused-retry.test.js. Here the
+  // one case that is the runtime's own: told to pass an account over, the manager hands it back all the same — it is not switched to.
+  it('the agent road: a manager that hands back an account the request was refused by, told to pass it over — the runtime does not switch to it: the notice’s error goes out as it is', async () => {
+    const getAccount = accountManager.getAccount
+    const asked = []
+    accountManager.getAccount = (excluded, model) => { asked.push([...excluded]); return THIRD }
+    const sent = []
+    try {
+      await assert.rejects(runOpenAIAgentTurn(streamOf(notice()), {
+        has_tools: true, allowed_tool_names: ['get_time'], tool_choice: 'auto', currentAccount: FIRST, requestBody: { model: MAX, messages: MESSAGES },
+        wholeAnswerRetry: { refusedSessions: () => [THIRD.email], takeNoticeSwitch: () => true },
+        sendChatRequest: async (body, options) => { sent.push(options); return { status: true, response: streamOf(agentAnswer()), currentAccount: THIRD } }
+      }), error => error instanceof DailyLimitNoticeError)
+    } finally {
+      accountManager.getAccount = getAccount
+    }
+    assert.deepEqual(asked, [[FIRST.email, THIRD.email]], 'the manager was told to pass over the account that gave the notice, and the one that refused')
+    assert.deepEqual(sent, [], 'no switch to an account the request was refused by')
+  })
+
   it('/v1/messages stream: a notice switch and the failover of a mid-stream break are counted apart — a stream gets both', async () => {
     // The first account gives the notice; the second's answer breaks before any block; the third answers.
     plan(notice(), [], answer('pong'))
@@ -1363,6 +1385,31 @@ describe('Qwen2API-jy9: the notice is switched while another account is left for
     assert.equal(sends.length, 3)
     assert.deepEqual(sends[1].excluded, [FIRST.email], 'the notice: away from the account that gave it')
     assert.deepEqual(sends[2].excluded, [SECOND.email], 'the break: away from the account that broke')
+  })
+
+  // Since Qwen2API-m2o / Qwen2API-jjw (2026-12-01): the stream's own sends — the switch for the notice, the failover of a break — take an
+  // account themselves, and the rotator hands back the least recently used one: the account whose session refused this request a moment
+  // ago, once the whole retry switched away from it (Qwen2API-27f). Asked again, it refused again — the 502 the retry had just spared the
+  // client. So the retry's list is merged into what each send passes over. Where the list is filled — through the real request module —
+  // is tests/session-refused-retry.test.js.
+  it('/v1/messages stream: both sends pass over the accounts whose session refused the request, besides the one each switches from', async () => {
+    for (const [round, first] of [['the notice', notice()], ['a break', null]]) {
+      const excluded = []
+      const res = streamRes()
+      await handleAnthropicStream(res, {
+        message_id: 'msg_refused', model: PLUS, hasTools: false, historyToolCalls: [], allowedToolNames: [],
+        toolSchemas: null, requestBody: { model: PLUS, messages: MESSAGES }, currentAccount: FIRST,
+        accountPinned: false, upstreamOptions: {}, client: null,
+        // The request's retry: an account that refused the session is on its list, and the notice has a switch.
+        wholeAnswerRetry: { refusedSessions: () => [THIRD.email], takeNoticeSwitch: () => true },
+        sendRequest: async (body, options) => {
+          excluded.push(options.excludeEmails)
+          return { status: true, response: streamOf(answer('pong')), currentAccount: SECOND }
+        }
+      }, first ? streamOf(first) : brokenStream())
+      assert.equal(anthropicText(res.output), 'pong', round)
+      assert.deepEqual(excluded, [[FIRST.email, THIRD.email]], `${round}: away from the account it switches from, and from the one that refused`)
+    }
   })
 
   it('/v1/messages stream: a break, then the notice on the account that took over — switched all the same, and the third answers', async () => {

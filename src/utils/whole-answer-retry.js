@@ -276,7 +276,7 @@ const CLIENT_LEFT = Symbol('client left')
  *   on and no other (its pictures were uploaded from that account's page). Such a request is not
  *   asked again for the daily-limit notice, nor for a session qwen.ai refused (Qwen2API-27f); the
  *   whole retry is not touched by it (Qwen2API-0mj).
- * @returns {{run: Function, wants: Function, takeNoticeSwitch: Function}}
+ * @returns {{run: Function, wants: Function, takeNoticeSwitch: Function, refusedSessions: Function}}
  */
 const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null, pinned = null } = {}) => {
     const startedAt = clock()
@@ -380,6 +380,21 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
          * @returns {boolean}
          */
         takeNoticeSwitch: takeNoticeSwitch,
+
+        /**
+         * The accounts whose session refused this request's chats/new so far (Qwen2API-27f), in the order they
+         * refused, for the sends a handler makes on its own inside its stream or turn (Qwen2API-m2o, Qwen2API-jjw):
+         * the switch for the daily-limit notice and the failover of a mid-stream break in the Anthropic stream, the
+         * agent runtime's failover, the empty-output compensation of chat.js. Each of them takes an account itself,
+         * and the rotator's choice is the least recently used — the very account that refused a moment ago, once the
+         * request has been switched away from it: asked again, it refused again, and the client got the 502 of the
+         * refusal where the whole retry had just spared it one. So they pass these over as the whole retry's own send
+         * does (excludeEmails). A copy: what a handler does with it does not touch the retry's list. Empty until the
+         * first switch for a refused session was made — and always, for a request bound to one account, which is never
+         * switched for a refusal.
+         * @returns {string[]}
+         */
+        refusedSessions: () => [...refusedSessions],
 
         /**
          * One request answered whole, with its one retry — and with as many switches for the daily-limit

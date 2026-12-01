@@ -281,6 +281,65 @@ test('destroying the response stream kills the curl child (client abort)', async
     call.child.emit('close', 0)
 })
 
+// Since Qwen2API-056 (the observation of 29.11): the send's signal (request.js#postChatRequest) — the client's leaving
+// while curl waits for qwen.ai's head. Before, the call went on to qwen.ai's answer for a client that was gone.
+test('a signal aborted while curl waits for qwen.ai’s head kills curl and rejects with ERR_CANCELED; a signal already aborted starts nothing', { timeout: 10000 }, async t => {
+    config.curlImpersonateBin = binPath
+    const calls = stubSpawn(t)
+    const controller = new AbortController()
+    const pending = transport.impersonatePostJson(URL, PAYLOAD, { headers: FE_HEADERS, timeoutMs: 5000, signal: controller.signal })
+    const call = calls[0]
+
+    controller.abort()
+
+    await assert.rejects(pending, error => error.code === 'ERR_CANCELED' && isTransportInterruption(error) === false)
+    assert.equal(call.child.killCount, 1, 'curl is killed, not left to its own time')
+    call.child.emit('close', null)
+
+    const gone = new AbortController()
+    gone.abort()
+    await assert.rejects(transport.impersonatePostJson(URL, PAYLOAD, { headers: FE_HEADERS, signal: gone.signal }),
+        error => error.code === 'ERR_CANCELED')
+    assert.equal(calls.length, 1, 'nothing was started for a client already gone')
+})
+
+test('a signal that stays: the answer is handed on as before, and the client leaving afterwards is the reader’s business — curl is killed by the stream’s closing, not by the signal', { timeout: 10000 }, async t => {
+    config.curlImpersonateBin = binPath
+    const calls = stubSpawn(t)
+    const controller = new AbortController()
+    const pending = transport.impersonatePostJson(URL, PAYLOAD, { headers: FE_HEADERS, timeoutMs: 5000, signal: controller.signal })
+    const call = calls[0]
+    respond(call, 'HTTP/2 200 \r\ncontent-type: text/event-stream\r\n\r\n')
+    const response = await pending
+
+    controller.abort()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(call.child.killCount, 0, 'the listener left with the answer')
+
+    response.data.destroy()
+    await new Promise(resolve => response.data.once('close', resolve))
+    assert.equal(call.child.killCount, 1, 'as before: the stream’s closing is what ends curl')
+    call.child.emit('close', 0)
+})
+
+test('the send’s signal travels to the egress in browser mode, and is not named when there is none', async t => {
+    config.completionsTransport = 'browser'
+    const browserEgress = require('../src/utils/browser-egress')
+    const sent = []
+    const answered = { status: 200, statusText: 'OK', headers: {}, data: PassThrough.from(['egress']) }
+    const real = browserEgress.postCompletions
+    browserEgress.postCompletions = async context => { sent.push(context); return answered }
+    t.after(() => { browserEgress.postCompletions = real })
+
+    const account = { email: 'who@example.invalid', token: TOKEN }
+    const controller = new AbortController()
+    await transport.postCompletions(URL, PAYLOAD, { headers: FE_HEADERS, timeout: 600000, signal: controller.signal }, { account })
+    await transport.postCompletions(URL, PAYLOAD, { headers: FE_HEADERS, timeout: 600000 }, { account })
+
+    assert.equal(sent[0].signal, controller.signal)
+    assert.equal('signal' in sent[1], false, 'a caller that brings none is read as before')
+})
+
 test('auto mode falls back to axios exactly once per process when the binary is missing', async t => {
     config.curlImpersonateBin = path.join(binDir, 'definitely-missing')
     const axiosCalls = stubAxiosPost(t)
