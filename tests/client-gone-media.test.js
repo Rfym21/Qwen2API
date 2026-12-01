@@ -1187,14 +1187,14 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
       assert.deepEqual(logs, [])
     })
 
-    it(`${surface.name}: only the worker's egress_timeout on chats/new is asked again — a chats/new that failed with no such word on it is not`, SOON, async context => {
+    it(`${surface.name}: only the worker's egress_timeout on chats/new is asked again for a death — a chats/new that failed with no such word on it is not, a refused session apart`, SOON, async context => {
       const lines = retryLines(context)
       const pauses = noPause()
-      // How else a chats/new can fail, and the status the client gets for it, as it always did.
+      // How else a chats/new can fail, and the status the client gets for it, as it always did. A refused session is
+      // not among them since Qwen2API-27f: it is the account's, not the request's, and has the request asked again (the test after).
       const NOT = [
         ['the category alone, as a direct transport leaves it', () => { throw new ChatCreationError('upstream_transport_error', 503) }, 503],
         ['page_closed', () => { throw timedOut('page_closed') }, 503],
-        ['a refused session', () => { throw new ChatCreationError('upstream_session_unauthorized', 502) }, 502],
         ['a challenge', () => { throw new ChatCreationError('upstream_waf_challenge', 503) }, 503],
         ['an error of the application\'s own', () => { throw new Error('scripted') }, 500]
       ]
@@ -1208,6 +1208,56 @@ describe('a whole answer asked for once more (Qwen2API-jk9): a client that leave
         assert.equal(res.statusCode, status, `${named}: ${JSON.stringify(res.body)}`)
       }
       assert.deepEqual(pauses, [], 'a chats/new that did not time out is not waited for')
+      assert.deepEqual(lines(), [])
+    })
+
+    // Since Qwen2API-27f (2026-12-01): a chats/new that refused the session is no death of the attempt, but the request is
+    // asked again all the same — from its start, with the account that refused passed over: a refused session is the
+    // account's, not the request's. Under its own count, and with no pause: another account is asked, not the same one later.
+    it(`${surface.name}: a chats/new that refused the session has the request asked again — at once, and delivered`, SOON, async context => {
+      // The refusal's own error lines are not the point here.
+      context.mock.method(logger, 'error', () => {})
+      const lines = retryLines(context)
+      const pauses = noPause()
+      const asked = answering([() => { throw new ChatCreationError('upstream_session_unauthorized', 502) }, () => WHOLE()])
+      const res = bunResponse()
+
+      // A request of this surface that names the account of its upload is bound to it (Qwen2API-fjk): this one names none.
+      await within(surface.ask(liveRequest(), res, { upload_account: null }), BEFORE.soon, 'the request ending')
+
+      assert.equal(surface.answered(res), 'pong')
+      assert.equal(asked.length, 2, 'asked again once')
+      assert.deepEqual(pauses, [])
+      assert.deepEqual(lines(), [...BEGAN('session_refused'), 'info REQUEST 非流式整体重试成功 (原因: session_refused, 1 switch)'])
+    })
+
+    it(`${surface.name}: a chats/new that refused the session, with no other account to ask for it, is the client’s as it was — the refusal, not a want of accounts`, SOON, async context => {
+      context.mock.method(logger, 'error', () => {})
+      const lines = retryLines(context)
+      // The request module's own refusal for want of an account, as sendChatRequest answers it.
+      const noAccount = { status: false, response: null, message: '没有可用的账户令牌', failure: { status: 503, code: 'upstream_error', overloaded: false, rateLimited: false, retryAfter: null } }
+      const asked = answering([() => { throw new ChatCreationError('upstream_session_unauthorized', 502) }, () => noAccount])
+      const res = bunResponse()
+
+      await within(surface.ask(liveRequest(), res, { upload_account: null }), BEFORE.soon, 'the request ending')
+
+      assert.equal(asked.length, 2, 'the switch was tried: the module was asked for another account, and had none')
+      assert.equal(res.statusCode, 502, JSON.stringify(res.body))
+      assert.deepEqual(lines(), BEGAN('session_refused'))
+    })
+
+    // A request of the OpenAI road that names the account of its upload is bound to it (Qwen2API-fjk); on the Anthropic
+    // road the binding comes of the pictures the request uploaded, which this harness makes no request do.
+    if (surface.name === '/v1/chat/completions') it(`${surface.name}: a request bound to the account of its upload is not asked again for a refused session — it cannot be served by another`, SOON, async context => {
+      context.mock.method(logger, 'error', () => {})
+      const lines = retryLines(context)
+      const asked = answering([() => { throw new ChatCreationError('upstream_session_unauthorized', 502) }, () => assert.fail('a bound request is not asked again')])
+      const res = bunResponse()
+
+      await within(surface.ask(liveRequest(), res, { upload_account: SENT.currentAccount }), BEFORE.soon, 'the request ending')
+
+      assert.equal(asked.length, 1)
+      assert.ok(res.statusCode >= 400, `${res.statusCode}`)
       assert.deepEqual(lines(), [])
     })
 

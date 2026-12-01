@@ -97,10 +97,28 @@
  * three roads go by one ceiling and one clock; a round that was the notice is no attempt of theirs, and is not
  * counted as one. A notice with no switch left is answered as the 429 it is — with the wait of the soonest
  * mark when the switch was refused for want of an account, as the request module says it.
+ *
+ * A session qwen.ai refused gets its switches too (Qwen2API-27f, 2026-12-01). chats/new answered `unauthorized`
+ * for the account the request was sent on, and the call's own recovery did not mend it — where the egress makes
+ * one, a reload of the page or a sign-in and the call once more (browser-egress.js#createChat); on a direct
+ * transport there is none to make. Until then the request was answered with the 502 of the refusal, and on prod
+ * one account out of sixteen did so for every request of its turn for thirteen hours. What is wrong is the
+ * account's session, not the request: the request is made again from its start with another account, which
+ * passes over the one that refused — the account is named to the next send (send takes the accounts refused so
+ * far) —, and the client never learns there was a first one. On the same conditions as the notice's switch: the
+ * request still young enough, the client there and told nothing, the request not bound to one account. Under
+ * SESSION_REFUSED_SWITCHES_MAX, and apart from the whole retry and from the notice's switches: a death of the
+ * attempt after a switch still gets its retry. A refusal that climbs out of the handler of an answer — a send the
+ * agent runtime makes inside a turn — is not switched here: it is the handler's, as it always was. A switch that
+ * could not even start — no other account left to ask — is answered with the refusal it was made for, as before; where
+ * the request module refuses by the quota's word, every other account out of the model, that is answered, as the
+ * notice's switch is. What becomes of the
+ * account is the session recovery's and the rotator's (v2-session-persistence.js#escalateToRelogin): after two
+ * sign-ins in a row whose session was refused it is put out of rotation for half an hour.
  */
 
 const { logger } = require('./logger')
-const { isRetryableNetworkError } = require('./request.js')
+const { isRetryableNetworkError, refusedSessionAccount } = require('./request.js')
 const {
   ChatCreationError, UpstreamResponseError, isContextAttachmentError, DailyLimitNoticeError
 } = require('./upstream-error.js')
@@ -141,6 +159,18 @@ const DAILY_LIMIT = 'daily_limit_notice'
 // 429 at this number, and is not asked on until its budget of age has run out.
 const DAILY_LIMIT_SWITCHES_MAX = 32
 
+// How the log lines name the switch made for a session qwen.ai refused (Qwen2API-27f): the same two lines,
+// with this reason — the counter of the logs reads it as it reads the others.
+const SESSION_REFUSED = 'session_refused'
+// The category of that refusal, as the request module's send throws it (upstream-error.js#ChatCreationError).
+const SESSION_REFUSED_CODE = 'upstream_session_unauthorized'
+// How many times, at the very most, one request is asked again for a refused session. Each switch passes over
+// the account that refused, so no switch asks the same account twice, and a request never needs more of them
+// than the pool has accounts; this is for the case in which that does not hold — an account handed back although
+// it refused. Four leaves every request the chance of a healthy account in a pool of five and more, and cuts
+// a pool that refuses wholesale at five chats/new for one request, where the client is answered with the refusal.
+const SESSION_REFUSED_SWITCHES_MAX = 4
+
 // How the log lines name the retry — begun, and delivered — of an answer read whole, and of a
 // stream (Qwen2API-6qx). The counter of the logs reads both (tools/egress-log-watch.js).
 const LINES = {
@@ -151,14 +181,16 @@ const LINES = {
 // Injectable, like setRecoveryClockForTests in v2-session-persistence.js and setTimingForTests
 // in browser-egress.js: tests move the clock instead of waiting the budget out, shorten or
 // hold the pause instead of sleeping through it, and lower the ceiling of the notice's switches
-// instead of riding out thirty-odd rounds.
+// and of a refused session's instead of riding out thirty-odd rounds.
 let clock = () => Date.now()
 let sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 let noticeSwitchesMax = DAILY_LIMIT_SWITCHES_MAX
-const setWholeAnswerRetryForTests = ({ now = null, pause = null, switchesMax = null } = {}) => {
+let sessionSwitchesMax = SESSION_REFUSED_SWITCHES_MAX
+const setWholeAnswerRetryForTests = ({ now = null, pause = null, switchesMax = null, sessionSwitches = null } = {}) => {
     clock = typeof now === 'function' ? now : () => Date.now()
     sleep = typeof pause === 'function' ? pause : ms => new Promise(resolve => setTimeout(resolve, ms))
     noticeSwitchesMax = Number.isInteger(switchesMax) && switchesMax >= 0 ? switchesMax : DAILY_LIMIT_SWITCHES_MAX
+    sessionSwitchesMax = Number.isInteger(sessionSwitches) && sessionSwitches >= 0 ? sessionSwitches : SESSION_REFUSED_SWITCHES_MAX
 }
 
 /**
@@ -242,7 +274,8 @@ const CLIENT_LEFT = Symbol('client left')
  *   answer is not written until it is whole.
  * @param {() => boolean} [request.pinned] - Whether the request can be served by the account it began
  *   on and no other (its pictures were uploaded from that account's page). Such a request is not
- *   asked again for the daily-limit notice; the whole retry is not touched by it (Qwen2API-0mj).
+ *   asked again for the daily-limit notice, nor for a session qwen.ai refused (Qwen2API-27f); the
+ *   whole retry is not touched by it (Qwen2API-0mj).
  * @returns {{run: Function, wants: Function, takeNoticeSwitch: Function}}
  */
 const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null, pinned = null } = {}) => {
@@ -250,12 +283,18 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
     const gone = () => client?.gone() === true
     // The ceiling of the notice's switches for this request, as it stands when the request begins
     const switchesMax = noticeSwitchesMax
+    // The ceiling of the switches for a refused session, as it stands when the request begins (Qwen2API-27f)
+    const sessionMax = sessionSwitchesMax
     // The words of this request's two lines
     const [begunLine, deliveredLine] = streamed ? LINES.streamed : LINES.whole
     // Said once the whole retry is under way: a death of the attempt gets the request's ONE retry.
     let spent = false
     // The switches made for the daily-limit notice (Qwen2API-jy9): their own count, apart from the whole retry.
     let noticeSwitches = 0
+    // The switches made for a session qwen.ai refused (Qwen2API-27f): apart from the whole retry and from the
+    // notice's; and the accounts that refused, in order — the next send passes over them.
+    let sessionSwitches = 0
+    const refusedSessions = []
 
     /**
      * Whether the request has a switch more for the daily-limit notice: under the ceiling, and while the
@@ -286,6 +325,18 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
      * @returns {boolean}
      */
     const wantsNotice = () => spoken?.() !== true && pinned?.() !== true && noticeSwitchLeft()
+
+    /**
+     * Whether the request has a switch more for a session qwen.ai refused (Qwen2API-27f): under the ceiling, and
+     * while the request is as young as the whole retry asks — and the switch taken when there is one, where the
+     * switch is made: in `run`, the only road that makes it.
+     * @returns {boolean}
+     */
+    const takeSessionSwitch = () => {
+        if (sessionSwitches >= sessionMax || clock() - startedAt >= WHOLE_ANSWER_RETRY_BUDGET_MS) return false
+        sessionSwitches += 1
+        return true
+    }
 
     /**
      * What a first attempt's death gets: the reason of the retry, CLIENT_LEFT — or null, and
@@ -332,9 +383,11 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
 
         /**
          * One request answered whole, with its one retry — and with as many switches for the daily-limit
-         * notice as the request has (Qwen2API-jy9).
+         * notice as the request has (Qwen2API-jy9), and for a session qwen.ai refused (Qwen2API-27f).
          * @param {object} handlers
-         * @param {() => Promise<object>} handlers.send - One sendChatRequest, as the client made the request
+         * @param {(refusedSessions?: string[]) => Promise<object>} handlers.send - One sendChatRequest, as the client made the request.
+         *   It takes the accounts whose session refused this request's chats/new so far (Qwen2API-27f), for the
+         *   request module to pass over: the roads give them to it as excludeEmails.
          * @param {(upstream: object) => Promise<boolean|void>} handlers.answer - Reads one answer and answers the
          *   client with it — whole, or streamed as it comes to its end; resolves with true once it was
          *   delivered. Whatever else it resolves with is a failure it answered itself.
@@ -345,11 +398,14 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
         run: async ({ send, answer, refused }) => {
             // The reason of the retry under way; null while this is the first attempt.
             let reason = null
+            // The refusal a switch for a refused session is made for (Qwen2API-27f), while that switch has not started
+            // yet — no send of it has come back with an answer of any kind. A switch that cannot start is answered with it.
+            let sessionCause = null
             for (;;) {
                 let failure = null
                 let upstream = null
                 try {
-                    upstream = await send()
+                    upstream = await send(refusedSessions)
                 } catch (error) {
                     // A rejection with nothing in it is still a failure, and goes back as one: thrown
                     // back as it is, it would leave the controller's catch with nothing to read.
@@ -365,13 +421,15 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                 }
                 if (!failure && (!upstream.status || !upstream.response)) failure = { refused: upstream }
                 if (!failure) {
+                    // The request was made: a switch under way has started.
+                    sessionCause = null
                     try {
                         const delivered = await answer(upstream)
                         if (reason && delivered === true) {
-                            // Since Qwen2API-jy9: how many switches the notice took to get here, said in the line.
-                            const switches = reason === DAILY_LIMIT
-                                ? `, ${noticeSwitches} switch${noticeSwitches === 1 ? '' : 'es'}`
-                                : ''
+                            // Since Qwen2API-jy9: how many switches the notice took to get here, said in the line; since
+                            // Qwen2API-27f the same of a refused session.
+                            const count = reason === DAILY_LIMIT ? noticeSwitches : reason === SESSION_REFUSED ? sessionSwitches : 0
+                            const switches = count > 0 ? `, ${count} switch${count === 1 ? '' : 'es'}` : ''
                             logger.info(`${deliveredLine} (原因: ${reason}${switches})`, 'REQUEST')
                         }
                         return delivered === true
@@ -395,6 +453,20 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                     logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
                     continue
                 }
+                // Since Qwen2API-27f (2026-12-01): chats/new refused the session of the account the request was sent
+                // on — a ChatCreationError of that category, thrown by the send; what climbs out of the answer is not
+                // looked at here (judge, below, as it always was). The request is asked again from its start with
+                // another account, on the notice's switch's conditions; the account that refused is passed over.
+                if (failure.thrown instanceof ChatCreationError && failure.thrown.code === SESSION_REFUSED_CODE) {
+                    if (gone()) return false
+                    if (spoken?.() === true || pinned?.() === true || !takeSessionSwitch()) throw failure.thrown
+                    const refusedOn = refusedSessionAccount(failure.thrown)
+                    if (refusedOn && !refusedSessions.includes(refusedOn)) refusedSessions.push(refusedOn)
+                    reason = SESSION_REFUSED
+                    sessionCause = failure.thrown
+                    logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
+                    continue
+                }
                 // A refusal is answered with what it says (refused, below) — on the notice's switch too: with no
                 // account left for the model the request module's refusal is the 429 of the quota, with the wait
                 // of the soonest mark; for any other reason it is what it is.
@@ -404,6 +476,15 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                 if (!verdict) {
                     // Not the retry's to mend — a first attempt that is not its, or the retry itself.
                     if (!failure.refused) throw failure.thrown || failure.broke
+                    // A switch for a refused session that could not start — the request module refused to send, and its
+                    // refusal carries no status of qwen.ai's (request.js#sendChatRequest answers so with no account left,
+                    // or by the quota's word) — is answered with the refusal the switch was made for, as before
+                    // Qwen2API-27f: the client reads the session's refusal, and not a want of accounts. Where the module
+                    // refuses by the quota's word — every other account out of the model —, that is answered instead, with
+                    // its wait, as the notice's switch is. A refusal that stands on a status of qwen.ai's is a send that
+                    // started: the switch is over, and the failure is answered as what it is.
+                    if (sessionCause && failure.refused.upstreamStatus === undefined &&
+                        failure.refused.failure?.rateLimited !== true) throw sessionCause
                     await refused(failure.refused)
                     return false
                 }
@@ -413,6 +494,8 @@ const createWholeAnswerRetry = ({ client = null, streamed = false, spoken = null
                     if (gone()) return false
                 }
                 reason = verdict
+                // A death's retry begins: whatever switch was under way is over with.
+                sessionCause = null
                 spent = true
                 logger.warn(`${begunLine} (原因: ${reason})`, 'REQUEST')
             }
@@ -426,5 +509,6 @@ module.exports = {
     reasonFor,
     WHOLE_ANSWER_RETRY_BUDGET_MS,
     CHATS_NEW_TIMEOUT_PAUSE_MS,
-    DAILY_LIMIT_SWITCHES_MAX
+    DAILY_LIMIT_SWITCHES_MAX,
+    SESSION_REFUSED_SWITCHES_MAX
 }
