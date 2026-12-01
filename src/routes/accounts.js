@@ -652,7 +652,7 @@ router.post('/forceRefreshAllAccounts', adminKeyVerify, async (req, res) => {
  *     lastUsed: number|null,
  *     stats: { chat: {input,output}, cli: {calls,input,output} },
  *     cliRequestNumber: number,
- *     status: { kind: string, cli: string, cooldownEndsAt: number|null, lastErrorAt: number|null, lastErrorCode: string|number|null,
+ *     status: { kind: string, cooldownReason: string|null, cli: string, cooldownEndsAt: number|null, lastErrorAt: number|null, lastErrorCode: string|number|null,
  *               quotaCooldowns: Array<{model: string, cooldownEndsAt: number}> }
  *   }],
  *   cliQuotaLimit: number
@@ -661,6 +661,11 @@ router.post('/forceRefreshAllAccounts', adminKeyVerify, async (req, res) => {
  * quotaCooldowns — since Qwen2API-0mj (2026-11-30): the quota marks in force, each with the upstream
  *   model it is for ('*' — the whole account). kind and cooldownEndsAt stay as they were: any mark in
  *   force shows the account as `cooldown` until the latest of them ends.
+ * cooldownReason — since Qwen2API-27f (2026-12-01): of an account that is `cooldown`, what keeps it out —
+ *   'failures' (the five-minute cooldown of transport failures), 'quota', or 'session_refused' (chats/new
+ *   refused again right after a password sign-in, twice in a row; the account is left alone for 30 minutes,
+ *   and no sign-in is made for it meanwhile): the mark whose end cooldownEndsAt is. null while the account
+ *   is not `cooldown`.
  */
 router.get('/accountStats', adminKeyVerify, async (req, res) => {
   try {

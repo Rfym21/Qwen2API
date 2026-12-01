@@ -591,6 +591,14 @@ class Account {
                 logger.info(`账户 ${account.email} 已被删除，跳过刷新`, 'TOKEN')
                 continue
             }
+            // Since Qwen2API-27f: an account out of rotation for a session its sign-ins do not mend is left alone this
+            // cycle, and not counted a failure. The refresh asks the worker for the account's session again, and signs the
+            // account in by password were the profile dead — the very thing the mark is against. The page renews its own
+            // token in place meanwhile (the worker's); the record follows the store again once the mark has ended.
+            if (this.accountSessionRefusedUntil(current.email) !== null) {
+                logger.info(`账户 ${current.email} 的会话在冷却中 (${AccountRotator.SESSION_REFUSED})，跳过刷新`, 'TOKEN')
+                continue
+            }
             if (current.token !== tokenAtStart.get(account.email) ||
                 !this.tokenManager.isTokenExpiringSoon(current.token, thresholdHours)) {
                 logger.info(`账户 ${account.email} 的令牌已是新的，跳过刷新`, 'TOKEN')
@@ -930,6 +938,52 @@ class Account {
      */
     recordAccountQuotaExhausted(email, retryAfterSeconds = null, model = null) {
         this.accountRotator.recordQuotaExhausted(email, retryAfterSeconds, model)
+    }
+
+    /**
+     * qwen.ai refused the account's session again right after a password sign-in, in a row (Qwen2API-27f): the
+     * account goes out of rotation for a while (account-rotator.js#recordSessionRefused). The count is the session
+     * recovery's (v2-session-persistence.js#escalateToRelogin), which is what calls this.
+     * @param {string} email - 邮箱地址
+     * @param {number|null} [refusals] - How many sign-ins in a row were refused their session
+     * @returns {number|null} when the account is taken in rotation again, in ms
+     */
+    recordAccountSessionRefused(email, refusals = null) {
+        return this.accountRotator.recordSessionRefused(email, refusals)
+    }
+
+    /**
+     * qwen.ai accepted a session of the account: the mark of a refused session ends, before its time
+     * (Qwen2API-27f; account-rotator.js#clearSessionRefused).
+     * @param {string} email - 邮箱地址
+     */
+    clearAccountSessionRefused(email) {
+        this.accountRotator.clearSessionRefused(email)
+    }
+
+    /**
+     * Since Qwen2API-27f: whether the account is out of rotation for a session its sign-ins do not mend — when
+     * that ends, in ms, or null. The session recovery asks it before it makes one (v2-session-persistence.js#renew).
+     * @param {string} email - 邮箱地址
+     * @returns {number|null}
+     */
+    accountSessionRefusedUntil(email) {
+        return this.accountRotator.sessionRefusedUntil(email)
+    }
+
+    /**
+     * Since Qwen2API-27f: whether the mark's probe is open — a marked account is taken again, and its session
+     * recovered by a reload and never by a sign-in, once every five minutes of the mark.
+     * @param {string} email - 邮箱地址
+     * @returns {boolean}
+     */
+    accountSessionProbeOpen(email) {
+        return this.accountRotator.sessionProbeOpen(email)
+    }
+
+    /** The mark's probe was made by a recovery of the session (Qwen2API-27f): the next one is a probe interval on. */
+    noteAccountSessionProbe(email) {
+        this.accountRotator.noteSessionProbe(email)
     }
 
     /**
