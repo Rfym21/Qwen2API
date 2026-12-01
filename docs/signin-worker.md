@@ -747,12 +747,14 @@ cookies сессии и без Bearer, — и кладёт ответ туда, 
 страницы своего же аккаунта, ничего не перезагружает: открытие уже обновило
 сессию, и продление отвечает ею (`renew no reload`).
 
-Строки лога воркера (их читает `tools/egress-log-watch.js`):
+Строки лога воркера (их читает `tools/egress-log-watch.js`; с образа Qwen2API-byl
+строки токена кончаются буквой прокси — ниже, «Строки транспорт-падений»; в логах до
+него хвоста нет):
 
 ```text
-… token-refresh ok (412 ms, 15 min left)                        токен обновлён на месте
-… token-refresh failed (refused, status 401, code unauthorized, 12 ms)   не обновился: вызов ушёл со старым токеном
-… token-refresh failed (network_error, 3 ms)                    обновление не дошло: минуту ни одна страница за этим прокси не пробует
+… token-refresh ok (412 ms, 15 min left) — proxy A             токен обновлён на месте
+… token-refresh failed (refused, status 401, code unauthorized, 12 ms) — proxy A   не обновился: вызов ушёл со старым токеном
+… token-refresh failed (network_error, 3 ms) — proxy A, net::ERR_CONNECTION_RESET auth.qwen.ai/api/v2/auths/refresh   обновление не дошло: минуту ни одна страница за этим прокси не пробует
 … resident-wait ended (waited 4312 ms for the page's streams)     навигация дождалась стримов
 … resident-wait 1 still running (waited 20000 ms for the page's streams)    дождалась только до предела: стрим оборван
 … page-load waited (12340 ms)                                   загрузка ждала очереди
@@ -778,6 +780,72 @@ after the pause (N sessions)`. Счётчик считает их по итог�
 `forget.deferred`, `forget.afterThePause.deleted`, `forget.mark.leftAlone` и
 так далее), текст строк в отчёт не попадает; форма, которой он не знает, —
 `unparsed.worker`.
+
+**Строки транспорт-падений (Qwen2API-byl, 01.12.2026).** До этого образа падение
+на дороге — страница не открылась, вызов не прошёл из страницы, обновление токена
+не дошло — писалось одной строкой со статусом и временем, и ничего о том, чем оно
+было: волна 01.12 (85 минут, вызовы всех страниц рвались через ≈8,15 с, двенадцать
+прокси; NOTES Qwen2API-atx, «РАЗБОР ВОЛНЫ») по журналу читалась одинаково, кто бы
+ни рвал — прокси или qwen.ai. Теперь строка падения кончается тем, чем оно было,
+через тире:
+
+```text
+… token-refresh ok (1213 ms, 14 min left) — proxy C                    обновился: за каким прокси
+… token-refresh failed (network_error, 8183 ms) — proxy C, net::ERR_CONNECTION_RESET auth.qwen.ai/api/v2/auths/refresh   не дошло: прокси и слово браузера
+… resident-close open_failed (3 pages) — proxy C, page.goto: net::ERR_CONNECTION_CLOSED at https://chat.qwen.ai/   страница не открылась
+… request POST /egress -> 502 8188ms — egress_failed, proxy C, net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chats/new   вызов из страницы не прошёл
+… egress-stream /api/v2/chat/completions egress_failed (1000 ms) — proxy C, net::ERR_CONNECTION_RESET chat.qwen.ai/api/v2/chat/completions
+… request POST /renew -> 500 21932ms — browser_error, proxy J, page.goto: net::ERR_TIMED_OUT at https://chat.qwen.ai/
+… silent-renew failed (error) — proxy C, page.goto: net::ERR_TIMED_OUT at https://chat.qwen.ai/
+… signin-step form filled (3400 ms) — proxy C                 шаг входа по паролю
+```
+
+Что в хвосте:
+
+- **Прокси — буквой, как `v2-acc.sh state`.** Аккаунты одного прокси делят
+  букву; адреса прокси в журнале нет, как не было адреса аккаунта. Букву считает
+  приложение (`src/utils/proxy-label.js`) — по порядку аккаунтов в
+  `/api/getAllAccounts`, как сценарий, — и шлёт с каждым вызовом (`proxyLabel`):
+  своего списка аккаунтов у воркера нет. Удаление аккаунта сдвигает буквы после
+  него: буква верна на момент, как и у сценария. Без прокси — `direct`;
+  приложение не сказало (вызов сценария, аккаунт за общим `PROXY_URL`, которого
+  сценарий не считает) — `proxy ?`. Буква, присланная один раз, стоит за
+  страницей и сессией, пока приложение не скажет другую.
+- **Слово браузера, `net::ERR_…`, — чем оборвался запрос.**
+  `ERR_TUNNEL_CONNECTION_FAILED` и `ERR_PROXY_*` — прокси; `ERR_CONNECTION_RESET`,
+  `ERR_CONNECTION_CLOSED`, `ERR_EMPTY_RESPONSE`, `ERR_HTTP2_*` — за прокси.
+  Вызов в странице его не знает (XMLHttpRequest говорит только «network error») —
+  воркер читает его с сети страницы (событие `requestfailed`), опознав свой
+  запрос по `x-request-id`; ждёт до `failureGraceMs` (250 мс), ибо два отчёта об
+  одном обрыве идут разными дорогами. Последний другой упавший запрос страницы в
+  окне вызова назван как её собственный (`page: net::ERR_…`) — предпроверка CORS
+  обновления метки воркера не несёт. `net::ERR_ABORTED` не считается ничьим: его
+  берёт навигация, скрипт страницы или собственный таймер вызова при тишине
+  qwen.ai — на настоящем браузере каждый таймаут вызова выглядел бы иначе как
+  слово о дороге. Поэтому у вызова, срезанного своим таймером (`timeout`), сеть не
+  спрашивается вовсе. Навигация говорит о себе сама — первой строкой ошибки
+  Playwright, маскированно (без адресов, реквизитов URL и реквизитов тела, до
+  160 знаков, и не через слово маски).
+- То же слово — в `message` ошибки, которую получает приложение; с этого же
+  образа приложение пишет его в свой журнал вместо заглушки `Signin worker
+  rejected the request.`
+- **Шаги входа по паролю:** `begun`, `/auth loaded`, `form ready`, `form
+  filled`, `submitted`, `left /auth`, `token read` — время от начала потока.
+  Входы 01.12 стали длиннее на 2,7 с (22 подряд), и по журналу не было видно,
+  какой шаг вырос.
+
+Счётчик читает хвосты: `transport.proxy.<буква>`, `transport.net.<ERR_…>`,
+`transport.line.<где>`, `tokenRefresh.ok.proxy.<буква>`, `signinStep.<шаг>`.
+Дорогой считается строка, где страница сама объявила сетевую ошибку
+(`egress_failed`; обновление с `network_error`) либо где стоит слово браузера
+(`net::ERR_…`, кроме `ERR_ABORTED`) — закрытие страницы и тихое продление только
+со словом браузера. `egress_timeout` и `browser_error` без слова браузера — не
+дорога: тишина по таймеру, зависший рендер, страница WAF, ответившая 403 на форму
+входа. Отказ входа, скрипт страницы и профиль без сессии не считаются, каким бы
+прокси они ни назывались. Вердикт называет волну — сколько падений, на скольких
+прокси, какие и что сказал браузер — когда прокси не меньше двух или падений не
+меньше трёх: одно-два на одном прокси говорят остальные жалобы. Строки логов до этого образа
+хвостов не имеют и считаются как раньше.
 
 `GET /health` показывает, что в силе: `pageTokenRefresh`, `streamWaitMs`,
 `loadMinIntervalMs`, `loadMaxWaitMs`, — и как длинна очередь загрузок:
