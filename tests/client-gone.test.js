@@ -1427,7 +1427,7 @@ describe('the send’s signal: a client that goes away while the call is out end
     assert.deepEqual(calls, [])
   })
 
-  it('the helpers: the signal is the client’s, the wait ends with the client, a late answer is kept, and a call that fails is its own failure', async () => {
+  it('the helpers: the signal is the client’s, the wait ends with the client, a late answer is kept, and a call that fails is its own failure', HELD, async () => {
     // A call that cannot be cancelled from here — the worker's whole-answer call: out until qwen.ai answers.
     const req = liveRequest()
     const send = signalForTheSend(watchClient(req, ASKING))

@@ -592,8 +592,9 @@ async function streamCompletions(context) {
  * @param {string} context.body - The v2.1 request body, serialized
  * @param {number} [context.timeoutMs] - How long qwen.ai may fall silent
  * @param {AbortSignal|null} [context.signal] - Since Qwen2API-056: the send's signal (request.js#postChatRequest). A client that goes away
- *   while the call is out ends it in ClientGoneError — the relay is hung up on (openCompletions) —, and the recovery a refusal would
- *   have got, with its retry, is not started for it. A caller that brings none is read as before.
+ *   while the call is out ends it in ClientGoneError — the relay is hung up on (openCompletions) —, and a call the loop would make
+ *   after it is refused at its start: a refusal the client never heard ends nothing but the call. A caller that brings none is read
+ *   as before.
  * @returns {Promise<object>} axios-shaped response with data as a Readable
  */
 async function postCompletions(context) {
@@ -605,8 +606,6 @@ async function postCompletions(context) {
     // The silence budget is the direct transports' unless the caller brings a
     // number of its own (an undefined one would arm every timer for "NaN").
     const call = { ...context, email, timeoutMs: context.timeoutMs ?? COMPLETIONS_TIMEOUT_MS }
-    // Since Qwen2API-056 (2026-12-01): the client gone, nothing is recovered and nothing retried for it.
-    const clientLeft = () => { if (call.signal?.aborted) throw new ClientGoneError() }
     // A sibling request may have recovered this account while this call was
     // out on a page that refused or challenged it: that one carries the retry.
     const recovered = async reason => {
@@ -621,7 +620,6 @@ async function postCompletions(context) {
             if (!challenge || attempt > 1) return response
             // Challenged again after the reload: the answer goes on as it is,
             // and the caller screens it as it screens a direct one's.
-            clientLeft()
             const live = await recovered(WAF_CHALLENGE)
             if (!live) return response
             // The challenged answer is nobody's now: its relay is closed.
@@ -629,7 +627,6 @@ async function postCompletions(context) {
             session = live
         } catch (error) {
             if (error.response?.status !== 401 || attempt > 1) throw error
-            clientLeft()
             const live = await recovered(UNAUTHORIZED)
             // Refused as a session while the account was being removed (Qwen2API-u50): a failure
             // the retry mends — by refusing it; the retry is where the removal is said.
